@@ -13,6 +13,8 @@ dependencies = [
     "mss>=9",
     "numpy>=1.26",
     "opencv-python>=4.8",
+    "google-genai>=1.64",
+    "httpx[http2]>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -31,3 +33,9 @@ markers = [
     "live: touches the model, mic or screen; skipped by default (run with -m live)",
 ]
 addopts = "-m 'not live'"
+asyncio_mode = "auto"
+filterwarnings = [
+    # google-genai's BaseApiClient.__del__ schedules aclose() again even after an
+    # explicit close; at loop teardown that task never runs. Harmless.
+    "ignore:coroutine 'BaseApiClient.aclose' was never awaited:RuntimeWarning",
+]

@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,15 +19,30 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     # --- keys (empty means "not configured"; live code must check) ---
-    gemini_api_key: SecretStr = SecretStr("")
+    gemini_api_key: SecretStr = Field(
+        SecretStr(""), validation_alias=AliasChoices("RCUA_GEMINI_API_KEY", "GEMINI_API_KEY")
+    )
     deepgram_api_key: SecretStr = SecretStr("")
 
-    # --- model ---
-    model_name: str = "gemini-flash-latest"
+    # --- model (identical for both agents) ---
+    model_name: str = "gemini-3.8-flash"
+    model_thinking_level: str = Field(
+        "LOW", description="Lowest level the model accepts: gemini-3.8-flash has no MINIMAL"
+    )
+    model_temperature: float = Field(0.0, ge=0)
+    model_max_output_tokens: int = Field(512, gt=0)
+    model_timeout_s: float = Field(30.0, gt=0)
     model_image_max_px: int = Field(1024, gt=0, description="Long side of frames sent to the model")
+    model_jpeg_quality: int = Field(85, ge=1, le=100)
+
+    # --- incremental parser ---
+    parser_max_object_chars: int = Field(
+        4000, gt=0, description="An unclosed object longer than this is dropped as malformed"
+    )
 
     # --- target Chrome window ---
     chrome_path: Path | None = Field(None, description="chrome.exe; None = auto-detect")

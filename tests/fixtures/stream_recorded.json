@@ -1,0 +1,45 @@
+{
+  "source": "recorded from rcua.model_client on 2026-12-20; model gemini-3-flash-preview, thinking MINIMAL; fixture tests/fixtures/page.png; instruction: type Rohit Rathod in the name field, rohit@example.com in email, then click Button 3",
+  "chunks": [
+    "{\"action",
+    "\":\"click\",\"mark\":1}\n{\"action\":\"type\",\"text\":\"Rohit Rath",
+    "od\"}\n{\"action\":\"click\",\"mark\":2}\n{\"action\":\"type\",\"text\":\"rohit@example",
+    ".com\"}\n{\"action\":\"click\",\"mark\":7}\n{\"action\":\"done\"}"
+  ],
+  "expected": [
+    [
+      "click",
+      {
+        "mark": 1
+      }
+    ],
+    [
+      "type",
+      {
+        "text": "Rohit Rathod"
+      }
+    ],
+    [
+      "click",
+      {
+        "mark": 2
+      }
+    ],
+    [
+      "type",
+      {
+        "text": "rohit@example.com"
+      }
+    ],
+    [
+      "click",
+      {
+        "mark": 7
+      }
+    ],
+    [
+      "done",
+      {}
+    ]
+  ]
+}

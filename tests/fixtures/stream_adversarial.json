@@ -1,0 +1,42 @@
+{
+  "source": "hand-written: prose, fences, array brackets, braces and escapes inside strings, multi-byte UTF-8, five malformed objects, one truncated object",
+  "text": "Sure! Here are the commands:\n```json\n[\n{\"action\":\"click\",\"mark\":14},\n{\"action\":\"type\",\"text\":\"Café ☕ नमस्ते {not a brace} \\\"quoted\\\" back\\\\slash\"},\n{\"action\":\"click\",\"mark\":},\n{\"action\":\"fly\",\"mark\":3}\n{\"action\":\"click\",\"mark\":\"14\"}\n{\"action\":\"click\",\"mark\":true}\n{\"action\":\"click\",\"mark\":2,\"x\":10}\n  {\n  \"action\": \"scroll\",\n  \"dx\": 0,\n  \"dy\": 600\n  }\n}\n{\"action\":\"key\",\"combo\":\"ctrl+l\"}\n{\"action\":\"wait\",\"ms\":300}\n]\n```\n{\"action\":\"done\"}\n{\"action\":\"click\",\"mark\":9",
+  "expected": [
+    [
+      "click",
+      {
+        "mark": 14
+      }
+    ],
+    [
+      "type",
+      {
+        "text": "Café ☕ नमस्ते {not a brace} \"quoted\" back\\slash"
+      }
+    ],
+    [
+      "scroll",
+      {
+        "dx": 0,
+        "dy": 600
+      }
+    ],
+    [
+      "key",
+      {
+        "combo": "ctrl+l"
+      }
+    ],
+    [
+      "wait",
+      {
+        "ms": 300
+      }
+    ],
+    [
+      "done",
+      {}
+    ]
+  ],
+  "expected_malformed": 6
+}
