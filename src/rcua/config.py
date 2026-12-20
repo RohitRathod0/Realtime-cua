@@ -1,0 +1,67 @@
+"""All thresholds and keys in one place.
+
+Values load from environment variables prefixed ``RCUA_`` or from a ``.env``
+file; every field has a default so the config loads with neither present.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="RCUA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- keys (empty means "not configured"; live code must check) ---
+    gemini_api_key: SecretStr = SecretStr("")
+    deepgram_api_key: SecretStr = SecretStr("")
+
+    # --- model ---
+    model_name: str = "gemini-flash-latest"
+    model_image_max_px: int = Field(1024, gt=0, description="Long side of frames sent to the model")
+
+    # --- target Chrome window ---
+    chrome_path: Path | None = Field(None, description="chrome.exe; None = auto-detect")
+    chrome_profile_dir: Path = Path(".chrome-profile")
+    chrome_start_url: str = "about:blank"
+    chrome_window_width: int = Field(1280, gt=0)
+    chrome_window_height: int = Field(800, gt=0)
+    target_window_title: str | None = Field(
+        None, description="Attach to a Chrome window whose title contains this, if no pid is given"
+    )
+    window_find_timeout_s: float = Field(10.0, gt=0)
+
+    # --- capture / change gate (hard problem 1) ---
+    capture_fps: float = Field(30.0, gt=0)
+    gate_width: int = Field(64, gt=0, description="Change-gate downscale width")
+    gate_height: int = Field(36, gt=0, description="Change-gate downscale height")
+    gate_presample_stride: int = Field(
+        4, ge=1, description="Take every Nth pixel before the gate downscale (speed)"
+    )
+    frame_diff_threshold: float = Field(
+        0.02, ge=0, le=1, description="Mean abs gray diff (0..1) to accept a frame"
+    )
+
+    # --- executor / staleness (hard problem 2) ---
+    crop_size_px: int = Field(64, gt=0, description="Side of the staleness-check crop")
+    crop_diff_threshold: float = Field(
+        0.10, ge=0, le=1, description="Mean abs diff (0..1) above which a click is stale"
+    )
+    max_cmd_age_ms: int = Field(1500, gt=0, description="Commands older than this are dropped")
+
+    # --- trace ---
+    trace_path: Path = Path("traces/trace.jsonl")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
