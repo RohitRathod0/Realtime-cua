@@ -29,10 +29,8 @@ class Settings(BaseSettings):
     deepgram_api_key: SecretStr = SecretStr("")
 
     # --- model (identical for both agents) ---
-    model_name: str = "gemini-3.8-flash"
-    model_thinking_level: str = Field(
-        "LOW", description="Lowest level the model accepts: gemini-3.8-flash has no MINIMAL"
-    )
+    model_name: str = "gemini-3-flash-preview"
+    model_thinking_level: str = Field("MINIMAL", description="Fixed for both agents")
     model_temperature: float = Field(0.0, ge=0)
     model_max_output_tokens: int = Field(512, gt=0)
     model_timeout_s: float = Field(30.0, gt=0)
