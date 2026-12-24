@@ -1,16 +1,17 @@
 import asyncio
+import base64
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import cv2
+import httpx
 import numpy as np
 import pytest
 
 from rcua import trace
 from rcua.config import Settings
-from rcua.model_client import ModelClient, _chunk_text, encode_frame
+from rcua.model_client import ModelAPIError, ModelClient, encode_frame
 from rcua.prompt import SYSTEM_PROMPT
 
 FIX = Path(__file__).parent / "fixtures"
@@ -20,56 +21,67 @@ ELEMENTS = [(1, "textbox", "Name"), (2, "textbox", "Email")] + [
 ]
 
 
-# ------------------------------------------------------------------ fakes
+# ------------------------------------------------------------------ fake SSE server
 
 
-def chunk(text="", thought=False, usage=None):
-    part = SimpleNamespace(text=text, thought=thought)
-    return SimpleNamespace(
-        candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))],
-        usage_metadata=usage,
-    )
+def sse(content=None, reasoning=None, usage=None) -> bytes:
+    delta = {}
+    if content is not None:
+        delta["content"] = content
+    if reasoning is not None:
+        delta["reasoning_content"] = reasoning
+    event = {"choices": [{"index": 0, "delta": delta}] if delta else []}
+    if usage is not None:
+        event["usage"] = usage
+    return f"data: {json.dumps(event)}\n\n".encode()
 
 
-class FakeModels:
-    """Mimics client.aio.models: records calls, streams scripted chunks."""
+DONE = b"data: [DONE]\n\n"
+
+
+class ScriptedStream(httpx.AsyncByteStream):
+    """Response body that yields scripted SSE bytes with delays; records close."""
 
     def __init__(self, script):
-        self.script = script  # list of (delay_s, chunk)
-        self.calls = []
-        self.closed = 0
+        self.script = script  # list of (delay_s, bytes)
         self.produced = 0
+        self.closed = False
 
-    async def generate_content_stream(self, *, model, contents, config):
-        self.calls.append({"model": model, "contents": contents, "config": config})
+    async def __aiter__(self):
+        for delay, data in self.script:
+            await asyncio.sleep(delay)
+            self.produced += 1
+            yield data
 
-        async def gen():
-            try:
-                for delay, ch in self.script:
-                    await asyncio.sleep(delay)
-                    self.produced += 1
-                    yield ch
-            finally:
-                self.closed += 1  # what the real SDK does: response.aclose()
-
-        return gen()
-
-    async def get(self, *, model):
-        return SimpleNamespace(name=model)
+    async def aclose(self):
+        self.closed = True
 
 
-def fake_client(script):
-    models = FakeModels(script)
-    return SimpleNamespace(aio=SimpleNamespace(models=models)), models
+class FakeAPI:
+    def __init__(self, script=(), status=200, body=b"", headers=None):
+        self.script, self.status, self.body, self.headers = list(script), status, body, headers or {}
+        self.requests: list[dict] = []
+        self.streams: list[ScriptedStream] = []
+
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        self.requests.append({"headers": dict(request.headers), "json": json.loads(request.content)})
+        if self.status != 200:
+            return httpx.Response(self.status, content=self.body, headers=self.headers)
+        s = ScriptedStream(self.script)
+        self.streams.append(s)
+        return httpx.Response(200, stream=s, headers={"content-type": "text/event-stream"})
 
 
-USAGE = SimpleNamespace(prompt_token_count=1980, cached_content_token_count=1024,
-                        candidates_token_count=40, thoughts_token_count=0)
+def client(api: FakeAPI, **overrides) -> ModelClient:
+    s = Settings(_env_file=None, nvidia_api_key="test-key", **overrides)
+    return ModelClient(s, transport=httpx.MockTransport(api.handler))
 
 
-@pytest.fixture
-def settings():
-    return Settings(_env_file=None, gemini_api_key="unused")
+USAGE = {"prompt_tokens": 1900, "completion_tokens": 40,
+         "prompt_tokens_details": {"cached_tokens": 1024},
+         "completion_tokens_details": {"reasoning_tokens": 0}}
 
 
 @pytest.fixture
@@ -88,83 +100,129 @@ def read_events(path):
 # ------------------------------------------------------------------ streaming + trace
 
 
-async def test_stream_yields_commands_and_traces_lifecycle(settings, trace_file):
-    client, models = fake_client([
-        (0.01, chunk('{"action":"click","mark":1}\n{"action":"ty')),
-        (0.01, chunk('pe","text":"Asha"}\n{"action":"done"}', usage=USAGE)),
+async def test_stream_yields_commands_and_traces_lifecycle(trace_file):
+    api = FakeAPI([
+        (0.01, sse(content="")),  # role-only / empty delta
+        (0.01, sse(content='{"action":"click","mark":1}\n{"action":"ty')),
+        (0.01, sse(content='pe","text":"Asha"}\n{"action":"done"}')),
+        (0.0, sse(usage=USAGE)),
+        (0.0, DONE),
     ])
-    mc = ModelClient(settings, genai_client=client)
+    mc = client(api)
     cmds = [c async for c in mc.stream(FRAME, "type Asha in name", ELEMENTS)]
+    await mc.aclose()
     assert [(c.action, c.args) for c in cmds] == [
         ("click", {"mark": 1}), ("type", {"text": "Asha"}), ("done", {})]
 
     ev = read_events(trace_file)
-    names = [e["event"] for e in ev]
-    assert names == ["request_sent", "first_token", "command_complete", "command_complete",
-                     "command_complete", "stream_end"]
-    sent, first, *_, end = ev
+    assert [e["event"] for e in ev] == ["request_sent", "http_response", "first_token",
+                                         "command_complete", "command_complete", "command_complete",
+                                         "stream_end"]
+    sent, resp, first, *_, end = ev
+    assert resp["status"] == 200
     assert first["ttft_ms"] > 0 and first["t_ns"] > sent["t_ns"]
     assert end["outcome"] == "complete" and end["commands"] == 3
-    assert end["cache_hit"] is True and end["cached_tokens"] == 1024
-    assert end["prompt_tokens"] == 1980 and end["output_tokens"] == 40
-    assert models.closed == 1
+    assert end["prompt_tokens"] == 1900 and end["output_tokens"] == 40
+    assert end["cached_tokens"] == 1024 and end["cache_hit"] is True
+    assert api.streams[0].closed
 
 
-async def test_cache_miss_is_logged(settings, trace_file):
-    usage = SimpleNamespace(prompt_token_count=1980, cached_content_token_count=None,
-                            candidates_token_count=5, thoughts_token_count=None)
-    client, _ = fake_client([(0, chunk('{"action":"done"}', usage=usage))])
-    [c async for c in ModelClient(settings, genai_client=client).stream(FRAME, "x")]
+async def test_cache_hit_is_null_when_api_does_not_report_it(trace_file):
+    api = FakeAPI([(0, sse(content='{"action":"done"}')),
+                   (0, sse(usage={"prompt_tokens": 10, "completion_tokens": 3})), (0, DONE)])
+    mc = client(api)
+    [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
     end = read_events(trace_file)[-1]
-    assert end["event"] == "stream_end" and end["cache_hit"] is False and end["cached_tokens"] == 0
+    assert end["cache_hit"] is None and end["cached_tokens"] is None and end["prompt_tokens"] == 10
 
 
-async def test_command_is_yielded_before_the_stream_finishes(settings, trace_file):
-    client, models = fake_client([
-        (0.0, chunk('{"action":"click","mark":5}')),
-        (0.5, chunk('\n{"action":"done"}')),
+async def test_reasoning_text_is_not_parsed_or_counted_as_first_token(trace_file):
+    api = FakeAPI([
+        (0.05, sse(reasoning='thinking about {"action":"click","mark":99}')),
+        (0.05, sse(content='{"action":"done"}')), (0, DONE),
     ])
-    gen = ModelClient(settings, genai_client=client).stream(FRAME, "click 5", ELEMENTS)
+    mc = client(api)
+    cmds = [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
+    assert [c.action for c in cmds] == ["done"]
+    first = next(e for e in read_events(trace_file) if e["event"] == "first_token")
+    assert first["ttft_ms"] >= 90  # timed at the answer text, not the reasoning
+
+
+async def test_command_is_yielded_before_the_stream_finishes(trace_file):
+    api = FakeAPI([(0.0, sse(content='{"action":"click","mark":5}')),
+                   (0.5, sse(content='\n{"action":"done"}')), (0, DONE)])
+    mc = client(api)
+    gen = mc.stream(FRAME, "click 5", ELEMENTS)
     t0 = time.perf_counter()
     first = await gen.__anext__()
     assert first.action == "click"
-    assert time.perf_counter() - t0 < 0.3 and models.produced == 1  # second chunk not yet produced
+    assert time.perf_counter() - t0 < 0.3 and api.streams[0].produced == 1
     await gen.aclose()
+    await mc.aclose()
 
 
-async def test_request_uses_fixed_prefix_and_config(settings, trace_file):
-    client, models = fake_client([(0, chunk('{"action":"done"}'))])
-    mc = ModelClient(settings, genai_client=client)
+async def test_request_body_static_prefix_and_settings(trace_file):
+    api = FakeAPI([(0, sse(content='{"action":"done"}')), (0, DONE)])
+    mc = client(api, model_name="vendor/some-vlm", model_max_output_tokens=256)
     for instr in ("click Button 3", "open the profile page"):
         [c async for c in mc.stream(FRAME, instr, ELEMENTS)]
-    a, b = models.calls
-    assert a["config"] is b["config"]  # identical static prefix on every call
-    assert a["config"].system_instruction == SYSTEM_PROMPT
-    assert a["config"].thinking_config.thinking_level.value == settings.model_thinking_level
-    assert a["config"].temperature == 0.0
-    assert a["model"] == settings.model_name
-    parts = a["contents"][0].parts
-    assert parts[0].inline_data.mime_type == "image/jpeg"  # image after the static prefix
-    assert "INSTRUCTION: click Button 3" in parts[1].text
+    await mc.aclose()
+    a, b = (r["json"] for r in api.requests)
+    assert a["messages"][0] == b["messages"][0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert a["model"] == "vendor/some-vlm" and a["stream"] is True
+    assert a["max_tokens"] == 256 and a["temperature"] == 0.0
+    assert a["stream_options"] == {"include_usage": True}
+    assert a["chat_template_kwargs"] == {"enable_thinking": False}
+    img, text = a["messages"][1]["content"]
+    assert img["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    jpeg = base64.b64decode(img["image_url"]["url"].split(",", 1)[1])
+    assert cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape == (640, 1024, 3)
+    assert "INSTRUCTION: click Button 3" in text["text"]
+    assert api.requests[0]["headers"]["authorization"] == "Bearer test-key"
 
 
-async def test_thought_parts_are_not_parsed(settings, trace_file):
-    client, _ = fake_client([
-        (0, chunk('{"action":"click","mark":99}', thought=True)),
-        (0, chunk('{"action":"done"}')),
-    ])
-    cmds = [c async for c in ModelClient(settings, genai_client=client).stream(FRAME, "x")]
+async def test_thinking_kwargs_can_be_turned_off(trace_file):
+    api = FakeAPI([(0, DONE)])
+    mc = client(api, model_disable_thinking=False)
+    [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
+    assert "chat_template_kwargs" not in api.requests[0]["json"]
+
+
+async def test_malformed_sse_lines_are_counted_not_fatal(trace_file):
+    api = FakeAPI([(0, b": keep-alive\n\n"), (0, b"data: {not json\n\n"),
+                   (0, sse(content='{"action":"done"}')), (0, DONE)])
+    mc = client(api)
+    cmds = [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
     assert [c.action for c in cmds] == ["done"]
+    assert read_events(trace_file)[-1]["bad_sse"] == 1
+
+
+# ------------------------------------------------------------------ errors: no retries
+
+
+async def test_http_error_raises_once_with_retry_after(trace_file):
+    api = FakeAPI(status=429, body=b'{"title":"Too Many Requests"}', headers={"retry-after": "7"})
+    mc = client(api)
+    with pytest.raises(ModelAPIError) as ei:
+        [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
+    assert ei.value.status == 429 and ei.value.retry_after_s == 7.0
+    assert len(api.requests) == 1  # no automatic retry
+    end = read_events(trace_file)[-1]
+    assert end["outcome"].startswith("error: ModelAPIError: HTTP 429")
 
 
 # ------------------------------------------------------------------ cancellation
 
 
-async def test_cancel_mid_stream(settings, trace_file):
-    client, models = fake_client(
-        [(0.0, chunk('{"action":"click","mark":1}\n'))] + [(0.2, chunk('{"action":"wait","ms":1}\n'))] * 20
-    )
-    mc = ModelClient(settings, genai_client=client)
+async def test_cancel_mid_stream(trace_file):
+    api = FakeAPI([(0.0, sse(content='{"action":"click","mark":1}\n'))]
+                  + [(0.2, sse(content='{"action":"wait","ms":1}\n'))] * 20 + [(0, DONE)])
+    mc = client(api)
     got = []
     first_cmd = asyncio.Event()
 
@@ -180,34 +238,25 @@ async def test_cancel_mid_stream(settings, trace_file):
     with pytest.raises(asyncio.CancelledError):
         await task
     cancel_ms = (time.perf_counter() - t0) * 1000
+    await mc.aclose()
 
     assert cancel_ms < 50
-    assert len(got) == 1 and models.produced < 20
-    assert models.closed == 1  # underlying response closed
+    assert len(got) == 1 and api.streams[0].produced < 20
+    assert api.streams[0].closed  # response body closed -> HTTP/2 stream reset
     end = read_events(trace_file)[-1]
     assert end["event"] == "stream_end" and end["outcome"] == "cancelled" and end["commands"] == 1
 
 
-async def test_consumer_break_closes_stream(settings, trace_file):
-    client, models = fake_client([(0, chunk('{"action":"click","mark":1}'))] + [(0.05, chunk(" "))] * 5)
-    gen = ModelClient(settings, genai_client=client).stream(FRAME, "x")
+async def test_consumer_break_closes_stream(trace_file):
+    api = FakeAPI([(0, sse(content='{"action":"click","mark":1}'))] + [(0.05, b": ping\n\n")] * 5)
+    mc = client(api)
+    gen = mc.stream(FRAME, "x")
     async for _ in gen:
         break
     await gen.aclose()
-    assert models.closed == 1
+    await mc.aclose()
+    assert api.streams[0].closed
     assert read_events(trace_file)[-1]["outcome"] == "closed"
-
-
-async def test_error_is_traced_and_raised(settings, trace_file):
-    class Boom:
-        async def generate_content_stream(self, **kw):
-            raise RuntimeError("503 UNAVAILABLE")
-
-    mc = ModelClient(settings, genai_client=SimpleNamespace(aio=SimpleNamespace(models=Boom())))
-    with pytest.raises(RuntimeError):
-        [c async for c in mc.stream(FRAME, "x")]
-    end = read_events(trace_file)[-1]
-    assert end["outcome"].startswith("error: RuntimeError: 503")
 
 
 # ------------------------------------------------------------------ helpers
@@ -218,27 +267,27 @@ def test_encode_frame_downscales_bgra_to_jpeg():
     data, w, h = encode_frame(bgra, 1024, 85)
     assert (w, h) == (1024, 640)
     assert data[:2] == b"\xff\xd8"  # JPEG magic
-    assert cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR).shape == (640, 1024, 3)
-
-
-def test_chunk_text_handles_empty_chunks():
-    assert _chunk_text(SimpleNamespace(candidates=None)) == ""
-    assert _chunk_text(SimpleNamespace(candidates=[])) == ""
-    assert _chunk_text(chunk("")) == ""
 
 
 def test_missing_key_is_an_error():
-    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
-        ModelClient(Settings(_env_file=None, gemini_api_key=""))
+    with pytest.raises(RuntimeError, match="NVIDIA_API_KEY"):
+        ModelClient(Settings(_env_file=None, nvidia_api_key=""))
 
 
-# ------------------------------------------------------------------ live (real Gemini)
+async def test_warm_hits_models_endpoint(trace_file):
+    mc = client(FakeAPI())
+    await mc.warm()
+    await mc.aclose()
+    assert any(e["event"] == "model_warm" for e in read_events(trace_file))
+
+
+# ------------------------------------------------------------------ live (real API)
 
 
 def live_settings():
     s = Settings()
-    if not s.gemini_api_key.get_secret_value():
-        pytest.skip("no Gemini key")
+    if not s.nvidia_api_key.get_secret_value():
+        pytest.skip("no NVIDIA key")
     return s
 
 

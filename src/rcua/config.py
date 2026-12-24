@@ -23,14 +23,17 @@ class Settings(BaseSettings):
     )
 
     # --- keys (empty means "not configured"; live code must check) ---
-    gemini_api_key: SecretStr = Field(
-        SecretStr(""), validation_alias=AliasChoices("RCUA_GEMINI_API_KEY", "GEMINI_API_KEY")
+    nvidia_api_key: SecretStr = Field(
+        SecretStr(""), validation_alias=AliasChoices("RCUA_NVIDIA_API_KEY", "NVIDIA_API_KEY")
     )
     deepgram_api_key: SecretStr = SecretStr("")
 
-    # --- model (identical for both agents) ---
-    model_name: str = "gemini-3-flash-preview"
-    model_thinking_level: str = Field("MINIMAL", description="Fixed for both agents")
+    # --- model (identical for both agents; OpenAI-compatible API) ---
+    model_base_url: str = "https://integrate.api.nvidia.com/v1"
+    model_name: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    model_disable_thinking: bool = Field(
+        True, description="Send chat_template_kwargs.enable_thinking=false (minimal reasoning)"
+    )
     model_temperature: float = Field(0.0, ge=0)
     model_max_output_tokens: int = Field(512, gt=0)
     model_timeout_s: float = Field(30.0, gt=0)

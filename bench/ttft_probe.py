@@ -11,6 +11,9 @@ equally. Calls are paced (--interval) to stay under the requests-per-minute
 quota; a 429 is waited out and retried, and counted in rate_limited, since a
 quota rejection is not a latency sample.
 
+Pacing: build.nvidia.com free tier is 40 requests/min (community-reported;
+the API sends no rate-limit headers), i.e. >= 1.5 s apart; default 2 s.
+
 Writes:
   bench/ttft_probe_calls.csv  one row per call (raw data, errors included)
   bench/ttft_probe.csv        one row per setting (p50/p95 TTFT, tokens, accuracy)
@@ -37,11 +40,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import cv2  # noqa: E402
-from google.genai import errors  # noqa: E402
 
 from rcua import trace  # noqa: E402
 from rcua.config import get_settings  # noqa: E402
-from rcua.model_client import ModelClient  # noqa: E402
+from rcua.model_client import ModelAPIError, ModelClient  # noqa: E402
 
 FRAME_PATH = ROOT / "tests/fixtures/page.png"
 INSTRUCTION = "click Button 3"  # same as tests/test_model_client.py live test
@@ -62,16 +64,9 @@ def pct(values: list[float], p: float) -> float | None:
     return v[max(0, math.ceil(p / 100 * len(v)) - 1)]
 
 
-def retry_delay_s(err: errors.APIError, default: float) -> float:
-    """Server-suggested wait from a 429's RetryInfo, else ``default``."""
-    for d in ((err.details or {}).get("error") or {}).get("details", []) or []:
-        delay = d.get("retryDelay") if isinstance(d, dict) else None
-        if isinstance(delay, str) and delay.endswith("s"):
-            try:
-                return float(delay[:-1]) + 1.0
-            except ValueError:
-                pass
-    return default
+def retry_delay_s(err: ModelAPIError, default: float) -> float:
+    """Server-suggested wait from a 429's Retry-After header, else ``default``."""
+    return err.retry_after_s + 1.0 if err.retry_after_s is not None else default
 
 
 class QuotaExhausted(RuntimeError):
@@ -89,8 +84,8 @@ async def call(mc: ModelClient, base, frame, size: int, quality: int, rid: str,
         try:
             cmds = [c async for c in mc.stream(frame, INSTRUCTION, ELEMENTS, request_id=req)]
             break
-        except errors.APIError as e:
-            if e.code == 429 and attempt < max_rate_retries:
+        except ModelAPIError as e:
+            if e.status == 429 and attempt < max_rate_retries:
                 wait = retry_delay_s(e, backoff_s)
                 if wait > max_wait_s:
                     raise QuotaExhausted(f"server asks to wait {wait:.0f}s: {e}"[:400]) from e
@@ -248,7 +243,7 @@ async def main(runs: int, interval_s: float, max_rate_retries: int, backoff_s: f
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs", type=int, default=10, help="calls per setting")
-    ap.add_argument("--interval", type=float, default=7.0, help="seconds between calls (quota pacing)")
+    ap.add_argument("--interval", type=float, default=2.0, help="seconds between calls (40 RPM quota)")
     ap.add_argument("--max-rate-retries", type=int, default=8, help="429 retries per call")
     ap.add_argument("--backoff", type=float, default=15.0, help="429 wait when the server gives none")
     ap.add_argument("--resume", action="store_true", help="keep recorded calls, run only the missing ones")
