@@ -38,7 +38,10 @@ class Settings(BaseSettings):
         20_000_000, gt=0, description="Groq: requests with an image must stay under 20 MB"
     )
     model_temperature: float = Field(0.0, ge=0)
-    model_max_output_tokens: int = Field(512, gt=0)
+    model_max_output_tokens: int = Field(
+        128, gt=0,
+        description="Replies are ~10 tokens per command; Groq charges the daily limit for prompt + max_tokens",
+    )
     model_timeout_s: float = Field(30.0, gt=0)
     model_image_max_px: int = Field(1024, gt=0, description="Long side of frames sent to the model")
     model_jpeg_quality: int = Field(85, ge=1, le=100)

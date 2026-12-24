@@ -13,7 +13,8 @@ For each command:
 5. clip          the point must be inside the window and the window must be
                  the one under the point (not covered); keys/typing need the
                  window in the foreground.
-6. fire          through an ``InputBackend`` (pynput by default).
+6. fire          through an ``InputBackend``: clicks and scrolls as one atomic
+                 SendInput call (move + button/wheel), keys via pynput.
 
 Coordinates are physical screen pixels: the process is per-monitor DPI
 aware, so UI Automation rects, mss pixels and cursor positions agree at any
@@ -81,16 +82,115 @@ class InputBackend(Protocol):
     def scroll(self, x: int, y: int, dx_notches: int, dy_notches: int) -> None: ...
 
 
-class PynputBackend:
-    """Real mouse/keyboard via pynput (SendInput). Needs DPI awareness first."""
+# Win32 SendInput structures (sizes match the 64-bit ABI: INPUT is 40 bytes).
+_ULONG_PTR = ctypes.c_size_t
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+WHEEL_DELTA = 120
+_MOVE_ABS = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+
+
+def _send_input(n: int, arr, size: int) -> int:
+    """user32.SendInput; a module-level hook so tests can record calls."""
+    return ctypes.windll.user32.SendInput(n, arr, size)
+
+
+def _virtual_screen() -> Rect:
+    gsm = ctypes.windll.user32.GetSystemMetrics  # physical px once DPI aware
+    return Rect(gsm(76), gsm(77), gsm(78), gsm(79))  # SM_[XY]VIRTUALSCREEN, SM_C[XY]VIRTUALSCREEN
+
+
+def _absolute(x: int, y: int, screen: Rect) -> tuple[int, int]:
+    """Screen px -> 0..65535 normalised over the virtual desktop.
+
+    Windows maps an absolute value ``a`` back to pixel floor(a * size / 65536),
+    so aim at the pixel's centre: that round-trips exactly for every pixel.
+    """
+    nx = ((x - screen.left) * 65536 + 32768) // max(1, screen.width)
+    ny = ((y - screen.top) * 65536 + 32768) // max(1, screen.height)
+    return min(max(nx, 0), 65535), min(max(ny, 0), 65535)
+
+
+def _mouse(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
+    inp = INPUT(type=INPUT_MOUSE)
+    inp.u.mi = _MOUSEINPUT(dx, dy, ctypes.c_uint32(data).value, flags, 0, 0)
+    return inp
+
+
+def _send(events: list[INPUT]) -> None:
+    """All events in ONE SendInput call: Windows inserts them into the input
+    stream back to back, so nothing (e.g. a physical mouse move) can land
+    between the move and the button events."""
+    arr = (INPUT * len(events))(*events)
+    sent = _send_input(len(events), arr, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        raise OSError(f"SendInput inserted {sent}/{len(events)} events "
+                      f"(error {ctypes.get_last_error() if sent == 0 else 0})")
+
+
+def click_events(x: int, y: int, count: int, screen: Rect) -> list[INPUT]:
+    """Absolute move to (x, y), then ``count`` x (left down, left up)."""
+    ax, ay = _absolute(x, y, screen)
+    events = [_mouse(_MOVE_ABS, ax, ay)]
+    for _ in range(count):
+        events += [_mouse(MOUSEEVENTF_LEFTDOWN), _mouse(MOUSEEVENTF_LEFTUP)]
+    return events
+
+
+def scroll_events(x: int, y: int, dx_notches: int, dy_notches: int, screen: Rect) -> list[INPUT]:
+    """Absolute move to (x, y), then wheel. Schema: positive dy scrolls down,
+    so the vertical wheel turns towards the user (negative delta)."""
+    ax, ay = _absolute(x, y, screen)
+    events = [_mouse(_MOVE_ABS, ax, ay)]
+    if dy_notches:
+        events.append(_mouse(MOUSEEVENTF_WHEEL, data=-dy_notches * WHEEL_DELTA))
+    if dx_notches:
+        events.append(_mouse(MOUSEEVENTF_HWHEEL, data=dx_notches * WHEEL_DELTA))
+    return events
+
+
+class Win32Backend:
+    """Mouse via one atomic SendInput call per action; keyboard via pynput.
+
+    Needs per-monitor DPI awareness (set here) so coordinates are physical px.
+    """
 
     def __init__(self) -> None:
         set_dpi_aware()
-        from pynput import keyboard, mouse
+        from pynput import keyboard
 
-        self._kb_mod, self._mouse_mod = keyboard, mouse
+        self._kb_mod = keyboard
         self.kb = keyboard.Controller()
-        self.mouse = mouse.Controller()
 
     def _key(self, name: str):
         K = self._kb_mod.Key
@@ -102,8 +202,10 @@ class PynputBackend:
         return getattr(K, name)
 
     def click(self, x: int, y: int, count: int = 1) -> None:
-        self.mouse.position = (x, y)
-        self.mouse.click(self._mouse_mod.Button.left, count)
+        _send(click_events(x, y, count, _virtual_screen()))
+
+    def scroll(self, x: int, y: int, dx_notches: int, dy_notches: int) -> None:
+        _send(scroll_events(x, y, dx_notches, dy_notches, _virtual_screen()))
 
     def type_text(self, text: str) -> None:
         self.kb.type(text)
@@ -115,10 +217,6 @@ class PynputBackend:
         for o in reversed(objs):
             self.kb.release(o)
 
-    def scroll(self, x: int, y: int, dx_notches: int, dy_notches: int) -> None:
-        self.mouse.position = (x, y)
-        # pynput: positive dy scrolls up; our schema: positive dy scrolls down.
-        self.mouse.scroll(dx_notches, -dy_notches)
 
 
 # --------------------------------------------------------------------------- window guard
@@ -266,7 +364,7 @@ class Executor:
     ) -> None:
         self.s = settings or get_settings()
         self.guard = guard
-        self.backend = backend if backend is not None else PynputBackend()
+        self.backend = backend if backend is not None else Win32Backend()
         self.sleep = sleep
 
     # ------------------------------------------------------------------ checks

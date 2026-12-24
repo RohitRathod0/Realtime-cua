@@ -149,7 +149,7 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
     from rcua import capture
     from rcua.agent_pipelined import PipelinedAgent
     from rcua.agent_sequential import SequentialAgent
-    from rcua.executor import Executor, PynputBackend, WindowGuard
+    from rcua.executor import Executor, Win32Backend, WindowGuard
     from rcua.marks import UIAMarker
     from rcua.model_client import ModelClient
 
@@ -173,7 +173,7 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
             trace.event("target_shift_scheduled", in_ms=shift_ms, shift_at=r["shift_at"])
 
     stop = lambda: flag_set(s, task["success_flag"])  # noqa: E731
-    executor = Executor(guard, PynputBackend(), s)
+    executor = Executor(guard, Win32Backend(), s)
     cap = None
     try:
         if mode == "sequential":

@@ -1,3 +1,4 @@
+import ctypes
 import json
 import sys
 import time
@@ -271,7 +272,7 @@ def test_live_click_lands_on_right_element():
     import ctypes
 
     from rcua import capture
-    from rcua.executor import PynputBackend, WindowGuard
+    from rcua.executor import Win32Backend, WindowGuard
     from rcua.marks import UIAMarker, build_marks
 
     capture.set_dpi_aware()
@@ -287,7 +288,7 @@ def test_live_click_lands_on_right_element():
         mf = build_marks(cap.grab(), UIAMarker(hwnd))
         assert mf.source == "uia", "UI Automation gave no elements"
         target = next(e for e in mf.elements if e.role == "button" and e.label == "Button 7")
-        r = Executor(guard, PynputBackend()).execute(cmd("click", mark=target.mark), mf, mf)
+        r = Executor(guard, Win32Backend()).execute(cmd("click", mark=target.mark), mf, mf)
         assert r.status == "fired", r.reason
         title = ""
         for _ in range(30):
@@ -332,3 +333,76 @@ def test_raw_coordinate_target_on_static_page_is_the_target_itself():
     ex, _, _ = make()
     mf = marked()
     assert ex.execute(cmd("click", mark=7), mf, mf).raw_target == "button:Button 3"
+
+
+# --------------------------------------------------------------------------- atomic SendInput
+
+
+def _record_send_input(monkeypatch):
+    from rcua import executor as ex_mod
+
+    calls = []
+
+    def fake(n, arr, size):
+        calls.append((n, [(arr[i].type, arr[i].u.mi.dx, arr[i].u.mi.dy, arr[i].u.mi.dwFlags,
+                           ctypes.c_int32(arr[i].u.mi.mouseData).value) for i in range(n)], size))
+        return n
+
+    monkeypatch.setattr(ex_mod, "_send_input", fake)
+    monkeypatch.setattr(ex_mod, "_virtual_screen", lambda: Rect(0, 0, 1921, 1201))
+    return calls
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 backend")
+def test_click_is_one_sendinput_call_with_three_events(monkeypatch):
+    from rcua import executor as ex_mod
+
+    calls = _record_send_input(monkeypatch)
+    ex_mod.Win32Backend().click(960, 600)
+    assert len(calls) == 1  # atomic: nothing can slip between move and click
+    n, events, size = calls[0]
+    assert n == 3 and size == ctypes.sizeof(ex_mod.INPUT) == (40 if sys.maxsize > 2**32 else 28)
+    (t0, x, y, f0, _), (t1, _, _, f1, _), (t2, _, _, f2, _) = events
+    assert t0 == t1 == t2 == ex_mod.INPUT_MOUSE
+    assert f0 == ex_mod.MOUSEEVENTF_MOVE | ex_mod.MOUSEEVENTF_ABSOLUTE | ex_mod.MOUSEEVENTF_VIRTUALDESK
+    assert f1 == ex_mod.MOUSEEVENTF_LEFTDOWN and f2 == ex_mod.MOUSEEVENTF_LEFTUP
+    # Windows maps a back to pixel floor(a * size / 65536): lands on (960, 600)
+    assert (x * 1921 // 65536, y * 1201 // 65536) == (960, 600)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 backend")
+def test_double_click_and_scroll_are_single_calls(monkeypatch):
+    from rcua import executor as ex_mod
+
+    calls = _record_send_input(monkeypatch)
+    b = ex_mod.Win32Backend()
+    b.click(10, 20, count=2)
+    b.scroll(500, 400, -1, 3)
+    assert [c[0] for c in calls] == [5, 3]
+    flags = [e[3] for e in calls[0][1]]
+    assert flags[1:] == [ex_mod.MOUSEEVENTF_LEFTDOWN, ex_mod.MOUSEEVENTF_LEFTUP] * 2
+    wheel = calls[1][1]
+    assert wheel[1][3] == ex_mod.MOUSEEVENTF_WHEEL and wheel[1][4] == -360  # 3 notches down
+    assert wheel[2][3] == ex_mod.MOUSEEVENTF_HWHEEL and wheel[2][4] == -120  # 1 notch left
+
+
+def test_absolute_coordinates_cover_the_virtual_desktop():
+    from rcua.executor import _absolute
+
+    screen = Rect(-1920, 0, 3840, 1080)  # second monitor to the left
+    for px in range(-1920, 1920):  # every pixel round-trips exactly
+        ax, _ = _absolute(px, 0, screen)
+        assert 0 <= ax <= 65535 and screen.left + ax * screen.width // 65536 == px
+    for py in range(0, 1080):
+        _, ay = _absolute(0, py, screen)
+        assert ay * screen.height // 65536 == py
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 backend")
+def test_partial_sendinput_raises(monkeypatch):
+    from rcua import executor as ex_mod
+
+    monkeypatch.setattr(ex_mod, "_send_input", lambda n, arr, size: 1)
+    monkeypatch.setattr(ex_mod, "_virtual_screen", lambda: Rect(0, 0, 1920, 1080))
+    with pytest.raises(OSError, match="1/3"):
+        ex_mod.Win32Backend().click(5, 5)
