@@ -380,3 +380,31 @@ async def test_live_cancel_mid_stream_and_reuse_connection(trace_file):
     assert ends["cancel-me"]["commands"] < 17  # stopped before the full plan
     assert cancel_ms < 100
     assert ends["after"]["outcome"] == "complete" and after
+
+
+async def test_on_sent_runs_after_request_sent(trace_file):
+    fired = []
+    mc = client(FakeAPI())
+    cmds = [c async for c in mc.stream(FRAME, "click Button 3", ELEMENTS,
+                                       on_sent=lambda: fired.append(trace.event("hook")))]
+    await mc.aclose()
+    assert len(fired) == 1
+    ev = read_events(trace_file)
+    names = [e["event"] for e in ev]
+    assert names.index("request_sent") + 1 == names.index("hook")  # right after the send
+    assert names.index("hook") < names.index("stream_end")
+
+
+async def test_pre_encoded_image_is_sent_as_is(trace_file):
+    from rcua.model_client import EncodedImage
+
+    jpeg, w, h = encode_frame(FRAME, 1024, 85)
+    api = FakeAPI()
+    mc = client(api)
+    _ = [c async for c in mc.stream(EncodedImage(jpeg, w, h), "click Button 3", ELEMENTS)]
+    await mc.aclose()
+    body = json.dumps(api.requests[0]["json"])
+    assert base64.b64encode(jpeg).decode() in body
+    sent = next(e for e in read_events(trace_file) if e["event"] == "request_sent")
+    assert sent["pre_encoded"] is True and (sent["w"], sent["h"]) == (w, h)
+    assert sent["encode_ms"] < 2 and sent["image_bytes"] == len(jpeg)

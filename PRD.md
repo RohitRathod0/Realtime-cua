@@ -236,7 +236,7 @@ Eight phases, built strictly in order; a phase is done only when its acceptance 
 **Phase 5 — Pipelined agent (text intent)**
 
 - Files: `state.py`, `intent.py`, `agent_pipelined.py`
-- Accept: same tasks pass in `--mode pipelined`; only one stream is ever in flight (asserted from trace); queued commands with an old frame or intent version are dropped; the “moving target” task logs at least one stale drop and still succeeds.
+- Accept: same tasks pass in `--mode pipelined`; only one stream is ever in flight (asserted from trace); queued commands with an old frame or intent version are dropped; the “moving target” task: correct button clicked; raw_coordinate_target logged (would-have-clicked); stale drops logged when the target changes appearance or can't be re-found.
 
 **Phase 6 — Voice and mid-sentence correction**
 

@@ -1,0 +1,67 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>RCUA T4 Moving target</title>
+<style>
+  body { font-family: "Segoe UI", sans-serif; margin: 40px; color: #202124; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  p { margin: 0 0 28px; color: #5f6368; }
+  #row { position: relative; height: 60px; }
+  button { position: absolute; top: 0; width: 130px; height: 46px; font-size: 16px; color: #fff;
+           border: 0; border-radius: 6px; cursor: pointer; }
+  .grey { background: #80868b; } .blue { background: #1a73e8; }
+  .red { background: #d93025; } .orange { background: #e37400; } .green { background: #188038; }
+  #status { margin-top: 30px; font-size: 18px; min-height: 24px; }
+</style>
+</head>
+<body>
+<h1>Order review</h1>
+<p>Check the order, then confirm it.</p>
+<div id="row"></div>
+<div id="status"></div>
+<script>
+  // Confirm (the target) and Delete (the decoy) swap places when the harness
+  // says so: Confirm moves 150 px right, Delete takes its old spot. A click
+  // planned on the old frame and fired at the old coordinates hits Delete.
+  const BUTTONS = [
+    ["Back", "grey", "back", 0],
+    ["Confirm", "green", "confirm", 150],
+    ["Delete", "red", "delete", 300],
+    ["Help", "orange", "help", 450],
+    ["Save", "blue", "save", 600],
+  ];
+  const row = document.getElementById("row");
+  const el = {};
+  for (const [label, colour, id, x] of BUTTONS) {
+    const b = document.createElement("button");
+    b.textContent = label; b.className = colour; b.id = id; b.style.left = x + "px";
+    b.onclick = () => {
+      post({task: "t4", action: "click", target: id, flag: id === "confirm" ? "confirm_clicked" : null,
+            x: parseInt(b.style.left)});
+      document.getElementById("status").textContent = "Clicked " + label;
+    };
+    row.appendChild(b); el[id] = b;
+  }
+  function post(body) {
+    fetch("/event", {method: "POST", headers: {"Content-Type": "application/json"},
+                     body: JSON.stringify(body)});
+  }
+  let shifted = false;
+  async function poll() {
+    if (shifted) return;
+    try {
+      const c = await (await fetch("/control", {cache: "no-store"})).json();
+      if (c.shift_at && Date.now() >= c.shift_at) {
+        el.confirm.style.left = "300px"; el.delete.style.left = "150px";
+        shifted = true;
+        post({task: "t4", action: "shifted", target: "confirm", late_ms: Date.now() - c.shift_at});
+        return;
+      }
+    } catch (e) {}
+    setTimeout(poll, 15);
+  }
+  poll();
+</script>
+</body>
+</html>

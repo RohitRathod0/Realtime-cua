@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, replace
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -56,6 +56,7 @@ class MarkedFrame:
     frame: Frame
     elements: list[Element]
     source: str = "uia"
+    encoded: Any = None  # model-ready marked JPEG, prepared ahead of time by observe
 
     def element(self, mark: int) -> Element | None:
         for e in self.elements:
@@ -215,6 +216,19 @@ class UIAMarker:
                 if attempt:
                     raise
         raise AssertionError("unreachable")
+
+    def warm(self) -> float:
+        """COM init + page-document lookup + one read, on the calling thread.
+
+        Call it on the thread that will build marks, before anything is
+        timed: the first call costs hundreds of ms, later ones ~10 ms.
+        Returns the warm-up time in ms.
+        """
+        t0 = trace.now_ns()
+        self.read()
+        ms = round((trace.now_ns() - t0) / 1e6, 2)
+        trace.event("uia_warmup", hwnd=self.hwnd, ms=ms, thread=threading.get_ident())
+        return ms
 
     def elements(self, frame: Frame) -> list[Element]:
         doc_rect, nodes = self.read()

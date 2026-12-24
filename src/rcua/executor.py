@@ -216,6 +216,24 @@ def crop_diff(
     return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32)))) / 255.0
 
 
+# --------------------------------------------------------------------------- counterfactual
+
+
+def raw_coordinate_target(seen_el: Element, current: MarkedFrame) -> str | None:
+    """Label of the element that now sits at the mark's *original* centre.
+
+    The counterfactual for a naive agent that clicks raw model-frame
+    coordinates: on the moving-target task this is the decoy. "role:label",
+    or None when nothing interactive is there any more.
+    """
+    x, y = seen_el.center
+    for e in current.elements:
+        r = e.rect
+        if r.left <= x < r.right and r.top <= y < r.bottom:
+            return f"{e.role}:{e.label}"
+    return None
+
+
 # --------------------------------------------------------------------------- executor
 
 
@@ -227,6 +245,7 @@ class ExecResult:
     point: tuple[int, int] | None = None
     element: Element | None = None
     diff: float | None = None
+    raw_target: str | None = None  # what the mark's original coordinates hit now
 
     @property
     def stale(self) -> bool:
@@ -296,7 +315,7 @@ class Executor:
 
     def _drop(self, cmd: Command, reason: str, **kw) -> ExecResult:
         trace.event("exec_drop", action=cmd.action, index=cmd.index, reason=reason,
-                    **{k: v for k, v in kw.items() if k in ("diff", "mark")})
+                    **{k: v for k, v in kw.items() if k in ("diff", "mark", "raw_coordinate_target")})
         return ExecResult("dropped", cmd.action, reason, diff=kw.get("diff"))
 
     def execute(self, cmd: Command, seen: MarkedFrame, current: MarkedFrame,
@@ -319,14 +338,17 @@ class Executor:
         win = self.guard.rect()
         point: tuple[int, int]
         el = diff = None
+        raw = None
         if cmd.action in _MARK_ACTIONS:
             pair = self.resolve(a["mark"], seen, current)
             if pair is None:
                 return self._drop(cmd, "stale: element not found", mark=a["mark"])
             old, el = pair
+            raw = raw_coordinate_target(old, current)
             diff = crop_diff(seen, old, current, el, self.s.crop_size_px)
             if diff > self.s.crop_diff_threshold:
                 return self._drop(cmd, f"stale: crop changed ({diff:.3f})", diff=round(diff, 4),
+                                  raw_coordinate_target=raw,
                                   mark=a["mark"])
             point = el.center
         else:
@@ -355,7 +377,8 @@ class Executor:
         trace.event(
             "exec_fire", action=cmd.action, index=cmd.index, x=point[0], y=point[1],
             mark=a.get("mark"), label=el.label if el else None, diff=diff,
+            raw_coordinate_target=raw,
             seen_frame=seen.frame.frame_id, current_frame=current.frame.frame_id,
             age_ms=round(age_ms, 2), input_ms=round((t1 - t0) / 1e6, 2),
         )
-        return ExecResult("fired", cmd.action, point=point, element=el, diff=diff)
+        return ExecResult("fired", cmd.action, point=point, element=el, diff=diff, raw_target=raw)

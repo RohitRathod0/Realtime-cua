@@ -29,7 +29,8 @@ import asyncio
 import base64
 import itertools
 import json
-from typing import Any, AsyncIterator, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Iterable, Mapping, Sequence, Callable
 
 import cv2
 import httpx
@@ -62,6 +63,15 @@ def encode_frame(img: np.ndarray, max_px: int, quality: int) -> tuple[bytes, int
         raise ValueError("JPEG encode failed")
     h, w = img.shape[:2]
     return buf.tobytes(), w, h
+
+
+@dataclass(frozen=True)
+class EncodedImage:
+    """A frame already downscaled and JPEG-encoded (e.g. ahead of time by observe)."""
+
+    jpeg: bytes
+    w: int
+    h: int
 
 
 def _ms(t0: int, t1: int) -> float:
@@ -137,23 +147,32 @@ class ModelClient:
 
     async def stream(
         self,
-        image: np.ndarray,
+        image: np.ndarray | EncodedImage,
         instruction: str,
         elements: Iterable[Mapping[str, Any] | Sequence[Any]] = (),
         request_id: Any = None,
+        on_sent: Callable[[], None] | None = None,
     ) -> AsyncIterator[Command]:
         """Yield each command the moment its JSON object closes.
 
+        ``on_sent`` runs right after the request is encoded and traced as
+        sent (the benchmark's moving-target trigger hangs off it).
         Cancel the consuming task to abort generation mid-stream.
         """
         rid = request_id if request_id is not None else next(self._ids)
         t_enc = trace.now_ns()
-        jpeg, w, h = encode_frame(image, self.s.model_image_max_px, self.s.model_jpeg_quality)
+        pre_encoded = isinstance(image, EncodedImage)
+        if pre_encoded:
+            jpeg, w, h = image.jpeg, image.w, image.h
+        else:
+            jpeg, w, h = encode_frame(image, self.s.model_image_max_px, self.s.model_jpeg_quality)
         body = self.build_body(jpeg, instruction, elements)
         t_sent = trace.event(
             "request_sent", req=rid, model=self.s.model_name, image_bytes=len(jpeg),
-            w=w, h=h, encode_ms=_ms(t_enc, trace.now_ns()),
+            w=w, h=h, encode_ms=_ms(t_enc, trace.now_ns()), pre_encoded=pre_encoded,
         )
+        if on_sent is not None:
+            on_sent()
 
         parser = CommandParser(self.s, stream_id=rid)
         usage: dict[str, Any] | None = None

@@ -38,7 +38,8 @@ from rcua.parser import Command
 
 class Model(Protocol):
     def stream(self, image: np.ndarray, instruction: str, elements: Iterable[Any] = (),
-               request_id: Any = None) -> AsyncIterator[Command]: ...
+               request_id: Any = None, on_sent: Callable[[], None] | None = None
+               ) -> AsyncIterator[Command]: ...
 
 
 class ElementSource(Protocol):
@@ -84,8 +85,10 @@ class SequentialAgent:
         executor: Executor,
         settings: Settings | None = None,
         stop_check: Callable[[], bool] | None = None,
+        on_model_request: Callable[[int], None] | None = None,
     ) -> None:
         self.grab = grab
+        self.on_model_request = on_model_request  # harness hook, e.g. T4's moving target
         self.uia = uia
         self.model = model
         self.executor = executor
@@ -122,9 +125,11 @@ class SequentialAgent:
             tm0 = trace.now_ns()
             self._last_call_ns = tm0
             self.requests += 1
+            hook = (lambda: self.on_model_request(step)) if self.on_model_request else None
             try:
                 async for cmd in self.model.stream(image, instruction, elements,
-                                                   request_id=f"s{step}" if attempt == 0 else f"s{step}r"):
+                                                   request_id=f"s{step}" if attempt == 0 else f"s{step}r",
+                                                   on_sent=hook):
                     if not cmds:
                         rec.first_cmd_ms = _ms(tm0, trace.now_ns())
                     cmds.append(cmd)

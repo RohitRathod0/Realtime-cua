@@ -48,8 +48,10 @@ class ScriptedModel:
         self.errors = list(errors)
         self.calls = []
 
-    async def stream(self, image, instruction, elements=(), request_id=None):
+    async def stream(self, image, instruction, elements=(), request_id=None, on_sent=None):
         self.calls.append((image.shape, instruction, list(elements), request_id))
+        if on_sent:
+            on_sent()
         trace.event("stream_end", req=request_id)  # stand-in for the client's own event
         if self.errors:
             err = self.errors.pop(0)

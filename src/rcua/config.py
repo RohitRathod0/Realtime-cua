@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     model_max_retry_wait_s: float = Field(30.0, ge=0, description="Longest Retry-After honoured on a 429")
     agent_max_steps: int = Field(3, gt=0, description="Model calls per run before giving up")
     empty_frame_retry_s: float = Field(0.2, ge=0, description="Wait after a frame with no marks")
+    pipelined_timeout_s: float = Field(90.0, gt=0, description="Give up a pipelined run after this")
     bench_dir: Path = Path("bench")
     bench_host: str = "127.0.0.1"
     bench_port: int = Field(8765, gt=0, lt=65536)

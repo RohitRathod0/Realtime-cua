@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from rcua.main import format_breakdown, load_tasks, main, step_breakdown
+from rcua.main import format_breakdown, inflight_from_trace, load_tasks, main, step_breakdown, task_success
 
 BENCH = Path(__file__).resolve().parents[1] / "bench"
 
@@ -13,7 +13,7 @@ def test_load_tasks():
 
 def test_cli_rejects_unknown_mode_and_task(capsys):
     with pytest.raises(SystemExit):
-        main(["--mode", "pipelined", "--task", "t1"])
+        main(["--mode", "turbo", "--task", "t1"])
     with pytest.raises(SystemExit):
         main(["--mode", "sequential", "--task", "t9"])
     assert "unknown task" in capsys.readouterr().err
@@ -44,3 +44,22 @@ def test_step_breakdown_joins_steps_with_model_requests():
     table = format_breakdown(rows)
     assert table.splitlines()[0].startswith("| step | elements | grab | marks")
     assert "| 1 | 12 | 10 | 41 | 6 | 57 | 8 | 610 | 652 | 60 | 770 |" in table
+
+
+def test_task_success_requires_flag_and_no_decoy_click():
+    t4 = load_tasks(BENCH)["t4"]
+    ok = {"flags": {"confirm_clicked": True}, "events": [{"action": "click", "target": "confirm"}]}
+    decoy = {"flags": {"confirm_clicked": True},
+             "events": [{"action": "click", "target": "delete"}, {"action": "click", "target": "confirm"}]}
+    assert task_success(t4, ok)
+    assert not task_success(t4, decoy)
+    assert not task_success(t4, {"flags": {}, "events": []})
+
+
+def test_inflight_from_trace():
+    ev = [{"event": "request_sent", "t_ns": 1}, {"event": "stream_end", "t_ns": 2},
+          {"event": "request_sent", "t_ns": 3}, {"event": "stream_end", "t_ns": 5}]
+    assert inflight_from_trace(ev) == 1
+    ev.append({"event": "request_sent", "t_ns": 4})
+    ev.append({"event": "stream_end", "t_ns": 6})
+    assert inflight_from_trace(ev) == 2

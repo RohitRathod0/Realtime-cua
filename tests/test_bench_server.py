@@ -67,3 +67,26 @@ def test_no_path_traversal_or_unknown_routes(server):
     assert httpx.get(f"{url}/tasks/%2e%2e/server.py").status_code == 404
     assert httpx.get(f"{url}/nope").status_code == 404
     assert httpx.post(f"{url}/nope").status_code == 404
+
+
+def test_control_schedules_target_shift(server):
+    url, _ = server
+    assert httpx.get(f"{url}/control").json() == {"shift_at": None}
+    import time
+    before = time.time() * 1000
+    r = httpx.post(f"{url}/control", json={"shift_in_ms": 300}).json()
+    assert before + 290 <= r["shift_at"] <= time.time() * 1000 + 310
+    assert httpx.get(f"{url}/control").json()["shift_at"] == r["shift_at"]
+    assert httpx.post(f"{url}/control", json={}).status_code == 400
+    httpx.post(f"{url}/reset", json={"task": "t4"})
+    assert httpx.get(f"{url}/control").json() == {"shift_at": None}
+
+
+def test_t4_page_swaps_confirm_and_delete(server):
+    url, _ = server
+    html = httpx.get(f"{url}/tasks/t4.html").text
+    assert "<title>RCUA T4 Moving target</title>" in html
+    assert '["Confirm", "green", "confirm", 150]' in html and '["Delete", "red", "delete", 300]' in html
+    assert 'el.confirm.style.left = "300px"; el.delete.style.left = "150px"' in html
+    tasks = json.loads((BENCH / "tasks" / "tasks.json").read_text(encoding="utf-8"))
+    assert tasks["t4"]["shift_on_first_request_ms"] == 300 and tasks["t4"]["fail_targets"] == ["delete"]

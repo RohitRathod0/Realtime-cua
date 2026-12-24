@@ -51,8 +51,19 @@ def ensure_server(s: Settings):
     return srv
 
 
+_client: httpx.Client | None = None
+
+
+def _http() -> httpx.Client:
+    """One keep-alive client for harness calls (a new client per call costs ~100s of ms)."""
+    global _client
+    if _client is None:
+        _client = httpx.Client(timeout=2)
+    return _client
+
+
 def bench_state(s: Settings) -> dict[str, Any]:
-    return httpx.get(bench_url(s, "/state"), timeout=2).json()
+    return _http().get(bench_url(s, "/state")).json()
 
 
 def flag_set(s: Settings, flag: str, wait_s: float = 0.5) -> bool:
@@ -63,7 +74,13 @@ def flag_set(s: Settings, flag: str, wait_s: float = 0.5) -> bool:
             return True
         if time.monotonic() >= deadline:
             return False
-        time.sleep(0.05)
+        time.sleep(0.02)
+
+
+def task_success(task: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Success flag set and no click on a failure target (e.g. T4's decoy)."""
+    clicked = {e.get("target") for e in state["events"] if e.get("action") == "click"}
+    return bool(state["flags"].get(task["success_flag"])) and not clicked & set(task.get("fail_targets", []))
 
 
 # --------------------------------------------------------------------------- trace summary
@@ -117,9 +134,20 @@ def format_breakdown(rows: list[dict[str, Any]]) -> str:
 # --------------------------------------------------------------------------- run
 
 
+def inflight_from_trace(events: list[dict[str, Any]]) -> int:
+    """Most model requests open at once, from request_sent / stream_end pairs."""
+    level = peak = 0
+    for e in sorted((e for e in events if e["event"] in ("request_sent", "stream_end")),
+                    key=lambda e: e["t_ns"]):
+        level += 1 if e["event"] == "request_sent" else -1
+        peak = max(peak, level)
+    return peak
+
+
 async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False,
                    max_steps: int | None = None) -> dict[str, Any]:
     from rcua import capture
+    from rcua.agent_pipelined import PipelinedAgent
     from rcua.agent_sequential import SequentialAgent
     from rcua.executor import Executor, PynputBackend, WindowGuard
     from rcua.marks import UIAMarker
@@ -128,43 +156,61 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
     task = load_tasks(s.bench_dir)[task_id]
     capture.set_dpi_aware()
     ensure_server(s)
-    httpx.post(bench_url(s, "/reset"), json={"task": task_id}, timeout=2)
+    _http().post(bench_url(s, "/reset"), json={"task": task_id})
 
     capture.launch_chrome(s, url=bench_url(s, f"/tasks/{task['page']}"))
     hwnd = capture.find_chrome_window(title_contains=task["title"], timeout_s=s.window_find_timeout_s)
     guard = WindowGuard(hwnd)
     guard.ensure_foreground()
-    cap = capture.WindowCapture.for_hwnd(hwnd)
     uia = UIAMarker(hwnd, s)
     model = ModelClient(s)
-    try:
-        # page ready: UI Automation sees its elements
-        deadline = time.monotonic() + s.page_ready_timeout_s
-        while not uia.elements(cap.grab()):
-            if time.monotonic() > deadline:
-                raise TimeoutError("task page never appeared in UI Automation")
-            time.sleep(0.2)
-        await model.warm()
+    shift_ms = task.get("shift_on_first_request_ms")
 
-        agent = SequentialAgent(cap.grab, uia, model, Executor(guard, PynputBackend(), s), s,
-                                stop_check=lambda: flag_set(s, task["success_flag"]))
-        result = await agent.run(task["instruction"], max_steps or task.get("max_steps"))
+    def on_request(step: int) -> None:
+        # moving-target tasks: the page moves its target N ms after the first frame is sent
+        if shift_ms is not None and step == 1:
+            r = _http().post(bench_url(s, "/control"), json={"shift_in_ms": shift_ms}).json()
+            trace.event("target_shift_scheduled", in_ms=shift_ms, shift_at=r["shift_at"])
+
+    stop = lambda: flag_set(s, task["success_flag"])  # noqa: E731
+    executor = Executor(guard, PynputBackend(), s)
+    cap = None
+    try:
+        if mode == "sequential":
+            cap = capture.WindowCapture.for_hwnd(hwnd)
+            deadline = time.monotonic() + s.page_ready_timeout_s
+            while not uia.elements(cap.grab()):  # page ready: UIA sees its elements
+                if time.monotonic() > deadline:
+                    raise TimeoutError("task page never appeared in UI Automation")
+                time.sleep(0.2)
+            await model.warm()
+            agent = SequentialAgent(cap.grab, uia, model, executor, s, stop_check=stop,
+                                    on_model_request=on_request)
+            result = await agent.run(task["instruction"], max_steps or task.get("max_steps"))
+        else:
+            agent = PipelinedAgent(lambda: capture.WindowCapture.for_hwnd(hwnd), uia, model, executor, s,
+                                   stop_check=stop, on_model_request=on_request)
+            await agent.wait_ready(s.page_ready_timeout_s)
+            await model.warm()
+            result = await agent.run(task["instruction"], max_steps or task.get("max_steps"))
+        time.sleep(0.3)  # let the page's last fetch land
         state = bench_state(s)
-        success = bool(state["flags"].get(task["success_flag"]))
-        trace.event("task_result", task=task_id, mode=mode, success=success,
-                    reason=result.reason, flags=state["flags"],
-                    clicks=[e.get("target") for e in state["events"]])
+        success = task_success(task, state)
+        trace.event("task_result", task=task_id, mode=mode, success=success, reason=result.reason,
+                    flags=state["flags"], clicks=[e.get("target") for e in state["events"]
+                                                  if e.get("action") == "click"])
         return {"task": task_id, "mode": mode, "success": success, "result": result, "state": state}
     finally:
         await model.aclose()
-        cap.close()
+        if cap is not None:
+            cap.close()
         if not keep_open:
             ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run one benchmark task with one agent.")
-    ap.add_argument("--mode", choices=["sequential"], required=True)
+    ap.add_argument("--mode", choices=["sequential", "pipelined"], required=True)
     ap.add_argument("--task", required=True, help="task id from bench/tasks/tasks.json, e.g. t1")
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--keep-open", action="store_true", help="leave the Chrome window open")
@@ -187,7 +233,13 @@ def main(argv: list[str] | None = None) -> int:
     print(format_breakdown(step_breakdown(events)))
     print(f"\ntask={a.task} mode={a.mode} success={out['success']} reason={r.reason} "
           f"model_calls={r.model_calls} first_action_ms={r.first_action_ms} total_ms={r.total_ms}")
-    print(f"clicks={[e.get('target') for e in out['state']['events']]}")
+    print(f"events={[(e.get('action'), e.get('target')) for e in out['state']['events']]}")
+    drops = [e for e in events if e["event"] == "exec_drop"]
+    print(f"stale_drops={sum(1 for e in drops if str(e.get('reason', '')).startswith('stale'))} "
+          f"drops={[e.get('reason') for e in drops]}")
+    opened = [e["inflight"] for e in events if e["event"] == "stream_open"]
+    print(f"max_inflight_requests={inflight_from_trace(events)}"
+          + (f" max_inflight_streams={max(opened)}" if opened else ""))
     if r.error:
         print(f"error={r.error}")
     print(f"trace={path}")

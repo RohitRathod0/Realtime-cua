@@ -7,7 +7,9 @@ Endpoints
   POST /event          {"task", "action", "target", "flag"?}; a non-null flag is
                        set to true (e.g. "continue_clicked")
   GET  /state          {"task", "flags": {...}, "events": [...]}; the success check
-  POST /reset          {"task"?}: clear events and flags before a run
+  POST /reset          {"task"?}: clear events, flags and control before a run
+  POST /control        {"shift_in_ms": N}: tell the page to move its target N ms from now
+  GET  /control        {"shift_at": epoch ms or null}; polled by moving-target pages
 
 Pages report clicks back with fetch(), so the success check is exact and does
 not depend on reading the screen.
@@ -37,6 +39,12 @@ class BenchState:
             self.task = task
             self.flags: dict[str, bool] = {}
             self.events: list[dict] = []
+            self.shift_at: float | None = None
+
+    def schedule_shift(self, in_ms: float) -> float:
+        with self._lock:
+            self.shift_at = time.time() * 1000 + in_ms
+            return self.shift_at
 
     def record(self, event: dict) -> None:
         with self._lock:
@@ -80,6 +88,8 @@ def make_handler(state: BenchState, tasks_dir: Path):
             path = self.path.split("?", 1)[0]
             if path == "/state":
                 return self._json(state.snapshot())
+            if path == "/control":
+                return self._json({"shift_at": state.shift_at})
             if path.startswith("/tasks/"):
                 f = (tasks_dir / path[len("/tasks/"):]).resolve()
                 if f.parent == tasks_dir and f.is_file() and f.suffix in _TYPES:
@@ -102,6 +112,12 @@ def make_handler(state: BenchState, tasks_dir: Path):
             if path == "/reset":
                 state.reset(body.get("task"))
                 return self._json({"ok": True})
+            if path == "/control":
+                try:
+                    in_ms = float(body["shift_in_ms"])
+                except (KeyError, TypeError, ValueError):
+                    return self._json({"error": "shift_in_ms required"}, HTTPStatus.BAD_REQUEST)
+                return self._json({"shift_at": state.schedule_shift(in_ms)})
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     return Handler

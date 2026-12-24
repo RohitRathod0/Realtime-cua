@@ -301,3 +301,34 @@ def test_live_click_lands_on_right_element():
     finally:
         cap.close()
         ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+
+
+def test_raw_coordinate_target_names_what_the_old_coordinates_hit_now(trace_file):
+    """T4 shape: Button 3 and Button 4 swap places. The click goes to Button 3
+    where it is now; the counterfactual records that clicking the mark's
+    original coordinates would have hit Button 4."""
+    ex, backend, _ = make()
+    seen = marked()
+    swapped = marked(frame_id=2)
+    els = swapped.elements
+    b3 = next(e for e in els if e.label == "Button 3")
+    b4 = next(e for e in els if e.label == "Button 4")
+    swapped.elements = [e for e in els if e.label not in ("Button 3", "Button 4")] + [
+        Element(b3.mark, b3.role, b3.label, b4.rect), Element(b4.mark, b4.role, b4.label, b3.rect)]
+    img = make_frames.page()
+    (x3, y3, w, h), (x4, y4, _, _) = make_frames.layout()[6][2], make_frames.layout()[7][2]
+    a, b = img[y3:y3 + h, x3:x3 + w].copy(), img[y4:y4 + h, x4:x4 + w].copy()
+    img[y3:y3 + h, x3:x3 + w], img[y4:y4 + h, x4:x4 + w] = b, a
+    swapped.frame.image = img
+    r = ex.execute(cmd("click", mark=7), seen, swapped)
+    assert r.status == "fired", r.reason
+    assert r.point == Element(0, "button", "", b4.rect).center  # Button 3 where it is now
+    assert r.raw_target == "button:Button 4"
+    ev = next(e for e in read_events(trace_file) if e["event"] == "exec_fire")
+    assert ev["label"] == "Button 3" and ev["raw_coordinate_target"] == "button:Button 4"
+
+
+def test_raw_coordinate_target_on_static_page_is_the_target_itself():
+    ex, _, _ = make()
+    mf = marked()
+    assert ex.execute(cmd("click", mark=7), mf, mf).raw_target == "button:Button 3"
