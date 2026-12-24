@@ -85,8 +85,10 @@ def test_render_marked_respects_frame_origin():
     _, tags = draw_marks(mf.frame.image, mf.elements, origin)
     t7 = next(t for t in tags if t.mark == 7)
     e7 = mf.element(7)
-    # tag sits at the element in *image* coordinates, not screen coordinates
-    assert abs(t7.rect.left - (e7.rect.left - origin[0])) <= 2
+    # tag sits inside the element in *image* coordinates, not screen coordinates
+    cx, cy = t7.rect.left + t7.rect.width // 2, t7.rect.top + t7.rect.height // 2
+    assert e7.rect.left - origin[0] <= cx < e7.rect.right - origin[0]
+    assert e7.rect.top - origin[1] <= cy < e7.rect.bottom - origin[1]
     assert render_marked(mf).shape == (800, 1280, 3)
 
 
@@ -232,17 +234,30 @@ def test_mark_tags_legible_after_downscale_to_512():
         for b in rects[i + 1:]:
             assert not (a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom)
 
-    # tags do not hide the element labels: the white label text pixels inside
-    # each button are (almost all) unchanged after drawing
+    # each tag lies inside its own element: centre within the element's rect,
+    # top-left corner placement, never in a gap between elements
+    by_mark = {e.mark: e for e in mf.elements}
+    for t in tags:
+        e = by_mark[t.mark]
+        cx, cy = t.rect.left + t.rect.width / 2, t.rect.top + t.rect.height / 2
+        assert e.rect.left <= cx < e.rect.right and e.rect.top <= cy < e.rect.bottom, t
+        assert e.rect.left < t.rect.left < e.rect.left + e.rect.width // 2, t  # left side, inset
+        for other in mf.elements:
+            if other.mark != t.mark:
+                o = other.rect
+                assert not (o.left <= cx < o.right and o.top <= cy < o.bottom), (t, other.label)
+
+    # tags stay in the left half of their box, so the right half of every
+    # button label (where "Button 6" differs from "Button 7") is untouched
     base = mf.frame.image
-    for e in mf.elements:
-        if e.role != "button":
-            continue
-        r = e.rect
-        inner = (slice(r.top + 4, r.bottom - 4), slice(r.left + 4, r.right - 4))
-        text_px = base[inner].min(axis=2) > 200
-        kept = np.all(img[inner] == base[inner], axis=2)[text_px].mean()
-        assert kept >= 0.98, (e.label, kept)
+    for t in tags:
+        e = by_mark[t.mark]
+        assert t.rect.right <= e.rect.left + e.rect.width // 2, t
+        if e.role == "button":
+            r = e.rect
+            right = (slice(r.top + 4, r.bottom - 4), slice(r.left + r.width // 2, r.right - 4))
+            text_px = base[right].min(axis=2) > 200
+            assert text_px.any() and np.all(img[right] == base[right], axis=2)[text_px].all(), e.label
 
     # at 512 px: digits >= 9 px tall, and each tag is read as its own number by
     # matching against sharp natively-rendered references for every mark 1..N
@@ -264,3 +279,13 @@ def test_mark_tags_legible_after_downscale_to_512():
         if best != t.mark:
             wrong.append((t.mark, best))
     assert not wrong
+
+
+def test_tag_for_element_smaller_than_tag_is_centred_on_it():
+    tiny = [Element(1, "checkbox", "Remember me", Rect(300, 300, 16, 16)),
+            Element(2, "button", "OK", Rect(400, 300, 200, 50))]
+    _, tags = draw_marks(make_frames.page(), tiny, legible_px=512)
+    t = tags[0]
+    cx, cy = t.rect.left + t.rect.width / 2, t.rect.top + t.rect.height / 2
+    assert 300 <= cx < 316 and 300 <= cy < 316
+    assert tags[1].rect.left > 400 and tags[1].rect.top > 300  # inset in the big box

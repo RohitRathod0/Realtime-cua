@@ -123,7 +123,7 @@ Each of the reviewer’s four questions gets one mechanism, one config knob and 
 
 ### 2. UI changes while the model generates a click
 
-- Set-of-marks: before sending a frame, draw numbered boxes over clickable elements (from the accessibility tree, falling back to OCR/contour detection) and send the element list with it. The model outputs `click(mark=14)`, never raw x,y.
+- Set-of-marks: before sending a frame, draw numbered boxes over clickable elements (from Windows UI Automation only; there is no OCR or contour fallback: if UI Automation returns no elements, `marks_empty` is traced and the frame is skipped) and send the element list with it. The model outputs `click(mark=14)`, never raw x,y.
 - The executor resolves mark 14 to coordinates from the **current** frame’s element list at execution time, matching by role + label, not by number alone.
 - Staleness check before every click: compare a 64×64 crop around the target in the current frame with the same crop from the frame the model saw (`frame_id`). If the difference exceeds `CROP_DIFF_THRESHOLD` (default 0.10, tuned in Phase 3) or the element cannot be re-found, drop the command, log it as stale and set `state_changed` so `infer` re-plans.
 - Commands older than `MAX_CMD_AGE_MS` (default 1,500) are dropped.
@@ -153,7 +153,7 @@ Python 3.12 with asyncio, one process, on Windows 11, driving a dedicated Chrome
 | --- | --- | --- |
 | Screen capture | `mss` | Fast, cross-platform, \~10 ms per grab |
 | Change detection, crops | `numpy`, `opencv-python` | Cheap pixel diff on downscaled frames |
-| Element marks | `Windows UI Automation via uiautomation (window rect + element tree)`; fallback OCR with `rapidocr-onnxruntime` | Gives role + label so marks survive layout shifts |
+| Element marks | `Windows UI Automation via uiautomation (window rect + element tree)`; no fallback (`marks_empty` is traced and the frame is skipped) | Gives role + label so marks survive layout shifts |
 | Input | `pynput` | Mouse + keyboard events; coordinates are correct once the process is DPI aware |
 | Audio | `sounddevice` | 16 kHz mono stream |
 | Speech-to-text | Deepgram streaming (partials + end-of-utterance); local fallback `faster-whisper` | Partials are needed for mid-sentence correction |

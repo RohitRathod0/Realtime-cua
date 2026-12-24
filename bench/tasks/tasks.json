@@ -1,0 +1,10 @@
+{
+  "t1": {
+    "name": "Click",
+    "page": "t1.html",
+    "title": "RCUA T1 Click",
+    "instruction": "Click the blue Continue button",
+    "success_flag": "continue_clicked",
+    "max_steps": 3
+  }
+}

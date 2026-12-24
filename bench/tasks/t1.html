@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>RCUA T1 Click</title>
+<style>
+  body { font-family: "Segoe UI", sans-serif; margin: 40px; color: #202124; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  p { margin: 0 0 28px; color: #5f6368; }
+  .grid { display: grid; grid-template-columns: repeat(4, 170px); gap: 26px 30px; }
+  button { height: 46px; font-size: 16px; color: #fff; border: 0; border-radius: 6px; cursor: pointer; }
+  .blue { background: #1a73e8; } .grey { background: #80868b; }
+  .green { background: #188038; } .red { background: #d93025; } .orange { background: #e37400; }
+  #status { margin-top: 30px; font-size: 18px; min-height: 24px; }
+</style>
+</head>
+<body>
+<h1>Checkout</h1>
+<p>Review your order, then continue.</p>
+<div class="grid" id="grid"></div>
+<div id="status"></div>
+<script>
+  // [label, colour, id]; three "Continue" buttons differ only by colour.
+  const BUTTONS = [
+    ["Back", "grey", "back"], ["Continue", "green", "continue-green"],
+    ["Help", "orange", "help"], ["Save", "blue", "save"],
+    ["Cancel", "red", "cancel"], ["Profile", "grey", "profile"],
+    ["Continue", "blue", "continue-blue"], ["Settings", "orange", "settings"],
+    ["Delete", "red", "delete"], ["Next", "green", "next"],
+    ["Continue", "grey", "continue-grey"], ["Submit", "orange", "submit"],
+  ];
+  const grid = document.getElementById("grid");
+  for (const [label, colour, id] of BUTTONS) {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.className = colour;
+    b.id = id;
+    b.onclick = () => {
+      const flag = id === "continue-blue" ? "continue_clicked" : null;
+      fetch("/event", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({task: "t1", action: "click", target: id, flag}),
+      });
+      document.getElementById("status").textContent = "Clicked " + label + " (" + colour + ")";
+    };
+    grid.appendChild(b);
+  }
+</script>
+</body>
+</html>

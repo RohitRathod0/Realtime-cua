@@ -147,12 +147,42 @@ class WindowGuard:
             return False
         return int(user32.GetAncestor(under, self._GA_ROOT) or 0) == self.hwnd
 
+    def is_foreground(self) -> bool:
+        return ctypes.windll.user32.GetForegroundWindow() == self.hwnd
+
     def ensure_foreground(self) -> bool:
-        user32 = ctypes.windll.user32
-        if user32.GetForegroundWindow() == self.hwnd:
+        """Bring the window to the front.
+
+        A background process may not take the foreground (Windows' foreground
+        lock), so plain SetForegroundWindow usually fails when the user is in
+        another app. Attaching to the current foreground thread's input
+        queue for the duration of the call lifts that restriction.
+        """
+        user32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        if self.is_foreground():
             return True
-        user32.SetForegroundWindow(self.hwnd)
-        return user32.GetForegroundWindow() == self.hwnd
+        if user32.IsIconic(self.hwnd):
+            user32.ShowWindow(self.hwnd, 9)  # SW_RESTORE
+        if user32.SetForegroundWindow(self.hwnd) and self.is_foreground():
+            return True
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        me = k32.GetCurrentThreadId()
+        attached = bool(fg_tid and fg_tid != me and user32.AttachThreadInput(me, fg_tid, True))
+        try:
+            user32.BringWindowToTop(self.hwnd)
+            user32.SetForegroundWindow(self.hwnd)
+            user32.SetFocus(self.hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(me, fg_tid, False)
+        for _ in range(20):  # the switch lands asynchronously
+            if self.is_foreground():
+                trace.event("window_foreground", hwnd=self.hwnd, attached=attached)
+                return True
+            time.sleep(0.01)
+        trace.event("window_not_foreground", hwnd=self.hwnd, foreground=int(fg or 0))
+        return False
 
 
 # --------------------------------------------------------------------------- staleness

@@ -88,6 +88,19 @@ class Settings(BaseSettings):
     exec_wait_max_ms: int = Field(5000, gt=0)
     exec_type_max_chars: int = Field(500, gt=0)
 
+    # --- agents / benchmark ---
+    model_min_interval_s: float = Field(
+        25.0, ge=0,
+        description="Gap between model calls; Groq free tier: 7,000 input tokens/min at ~2.9k per call",
+    )
+    model_max_retry_wait_s: float = Field(30.0, ge=0, description="Longest Retry-After honoured on a 429")
+    agent_max_steps: int = Field(3, gt=0, description="Model calls per run before giving up")
+    empty_frame_retry_s: float = Field(0.2, ge=0, description="Wait after a frame with no marks")
+    bench_dir: Path = Path("bench")
+    bench_host: str = "127.0.0.1"
+    bench_port: int = Field(8765, gt=0, lt=65536)
+    page_ready_timeout_s: float = Field(15.0, gt=0, description="Wait for UIA to see the task page")
+
     # --- trace ---
     trace_path: Path = Path("traces/trace.jsonl")
 

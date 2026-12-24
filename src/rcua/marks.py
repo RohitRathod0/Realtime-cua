@@ -272,14 +272,13 @@ def refind(old: Element, current: Sequence[Element]) -> Element | None:
 
 # --------------------------------------------------------------------------- overlay
 
-# Dark, saturated tag colours (BGR); white text on each has contrast >= 4.5:1.
+# Achromatic tag/box colours (BGR), alternating so neighbours stay distinct.
+# No hue on purpose: a coloured outline next to a button reads as the
+# button's colour ("the blue Continue button"), so marks must not add colour.
+# White text on each has contrast >= 4.5:1.
 PALETTE: tuple[tuple[int, int, int], ...] = (
-    (0, 0, 200),      # red
-    (160, 60, 0),     # blue
-    (130, 0, 130),    # purple
-    (0, 100, 0),      # green
-    (0, 70, 160),     # brown/orange
-    (90, 90, 0),      # teal
+    (0, 0, 0),        # black
+    (80, 80, 80),     # dark grey
 )
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 TAG_TEXT_PX = 10  # digit height at marks_legible_px
@@ -292,16 +291,6 @@ class Tag:
     color: tuple[int, int, int]
 
 
-def _overlaps(a: Rect, b: Rect) -> bool:
-    return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom
-
-
-def _overlap_area(a: Rect, b: Rect) -> int:
-    w = min(a.right, b.right) - max(a.left, b.left)
-    h = min(a.bottom, b.bottom) - max(a.top, b.top)
-    return w * h if w > 0 and h > 0 else 0
-
-
 def draw_marks(
     image: np.ndarray,
     elements: Sequence[Element],
@@ -312,10 +301,13 @@ def draw_marks(
 
     ``origin`` is the screen position of the image's top-left pixel
     (``frame.rect.left, frame.rect.top``). Tags are scaled by
-    long_side / ``legible_px`` so the digits are ~11 px tall once the image
-    is downscaled to ``legible_px``. Each tag goes in the corner spot around
-    its box that hides the least page content (edge pixels), never on top
-    of another tag, preferring not to cover neighbouring elements.
+    long_side / ``legible_px`` so the digits are ~10 px tall once the image
+    is downscaled to ``legible_px``.
+
+    Each tag sits *inside its own element's box*, in the top-left corner,
+    inset from the outline, so a tag can never be read as belonging to a
+    neighbour. An element smaller than its tag gets the tag centred on it
+    (the tag overflows, but its centre stays inside the element).
     """
     legible_px = legible_px or get_settings().marks_legible_px
     img = image[:, :, :3].copy() if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -325,47 +317,26 @@ def draw_marks(
     thick = max(1, round(1.4 * k))
     box_thick = max(1, round(1.0 * k))
     pad = max(1, round(1.5 * k))
-    # "ink" map of the page: tags go where they hide the least content
-    edges = cv2.Canny(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 50, 150)
-    ink = cv2.integral((edges > 0).astype(np.uint8))
+    inset = box_thick + max(1, round(0.5 * k))
     ox, oy = origin
-    boxes = [Rect(e.rect.left - ox, e.rect.top - oy, e.rect.width, e.rect.height) for e in elements]
-    for i, b in enumerate(boxes):
-        cv2.rectangle(img, (b.left, b.top), (b.right - 1, b.bottom - 1), PALETTE[i % len(PALETTE)], box_thick)
-
-    def ink_under(r: Rect) -> int:
-        return int(ink[r.bottom, r.right] - ink[r.top, r.right] - ink[r.bottom, r.left] + ink[r.top, r.left])
-
     tags: list[Tag] = []
-    for i, (e, b) in enumerate(zip(elements, boxes)):
+    for i, e in enumerate(elements):
         color = PALETTE[i % len(PALETTE)]
+        b = Rect(e.rect.left - ox, e.rect.top - oy, e.rect.width, e.rect.height)
+        cv2.rectangle(img, (b.left, b.top), (b.right - 1, b.bottom - 1), color, box_thick)
         text = str(e.mark)
         (tw, th), base = cv2.getTextSize(text, _FONT, font_scale, thick)
-        tag_w, tag_h = tw + 2 * pad, th + base + 2 * pad
-        # candidates in order of preference: hugging the box's corners
-        spots = [
-            (b.left, b.top - tag_h), (b.left - tag_w, b.top), (b.left, b.top),
-            (b.right - tag_w, b.top), (b.right, b.top), (b.right - tag_w, b.top - tag_h),
-            (b.left, b.bottom), (b.left - tag_w, b.bottom - tag_h),
-        ]
-        best, best_cost = None, None
-        for rank, (tx, ty) in enumerate(spots):
-            tx = min(max(tx, 0), w - tag_w)
-            ty = min(max(ty, 0), h - tag_h)
-            r = Rect(tx, ty, tag_w, tag_h)
-            cost = ink_under(r) + rank  # ties go to the earlier spot
-            if any(_overlaps(r, t.rect) for t in tags):
-                cost += 1_000_000
-            # element interiors hold labels even when they have few edges
-            # (light text on a light button): prefer the gaps between elements
-            cost += sum(_overlap_area(r, ob) for ob in boxes) // 8
-            if best_cost is None or cost < best_cost:
-                best, best_cost = r, cost
-        chosen = best
-        cv2.rectangle(img, (chosen.left, chosen.top), (chosen.right - 1, chosen.bottom - 1), color, -1)
-        cv2.putText(img, text, (chosen.left + pad, chosen.top + pad + th), _FONT, font_scale,
+        tag_w, tag_h = tw + 2 * pad, th + 2 * pad + base // 3  # digits have no descenders
+        # top-left corner, inset; centred on the element on an axis where it does not fit
+        tx = b.left + inset if tag_w <= b.width - 2 * inset else b.left + (b.width - tag_w) // 2
+        ty = b.top + inset if tag_h <= b.height - 2 * inset else b.top + (b.height - tag_h) // 2
+        tx = min(max(tx, 0), w - tag_w)
+        ty = min(max(ty, 0), h - tag_h)
+        r = Rect(tx, ty, tag_w, tag_h)
+        cv2.rectangle(img, (r.left, r.top), (r.right - 1, r.bottom - 1), color, -1)
+        cv2.putText(img, text, (r.left + pad, r.top + pad + th), _FONT, font_scale,
                     (255, 255, 255), thick, cv2.LINE_AA)
-        tags.append(Tag(e.mark, chosen, color))
+        tags.append(Tag(e.mark, r, color))
     return img, tags
 
 
