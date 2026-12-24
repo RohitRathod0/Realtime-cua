@@ -23,6 +23,8 @@ display scaling.
 
 from __future__ import annotations
 
+import re
+
 import ctypes
 import time
 from ctypes import wintypes
@@ -315,6 +317,42 @@ def crop_diff(
 
 
 # --------------------------------------------------------------------------- counterfactual
+
+
+# --------------------------------------------------------------------------- action policy
+
+# Actions that only look: they may run on a partial transcript.
+READ_ONLY_ACTIONS = frozenset({"scroll", "wait"})
+# Labels whose click commits something that cannot simply be undone (PRD:
+# submit, send, delete, purchase, closing a tab). Matched as whole words.
+IRREVERSIBLE_WORDS = frozenset({
+    "submit", "send", "delete", "remove", "purchase", "buy", "pay", "checkout", "order",
+    "confirm", "close", "discard", "erase", "transfer", "publish", "post", "unsubscribe",
+    "sign out", "log out", "logout",
+})
+IRREVERSIBLE_COMBOS = frozenset({"enter", "ctrl+w", "ctrl+f4", "alt+f4", "ctrl+shift+w", "delete"})
+
+
+def is_irreversible(cmd: Command, seen: MarkedFrame | None) -> bool:
+    """Would ``cmd`` commit something (submit, send, delete, buy, close a tab)?
+
+    Unknown is treated as irreversible: a click on a mark that is not in
+    ``seen`` counts, since nothing says what it would hit."""
+    if cmd.action in _MARK_ACTIONS:
+        el = seen.element(cmd.args.get("mark")) if seen is not None else None
+        if el is None:
+            return True
+        label = " ".join(re.findall(r"[a-z]+", el.label.lower()))
+        return any(re.search(rf"\b{w}\b", label) for w in IRREVERSIBLE_WORDS)
+    if cmd.action == "key":
+        keys = parse_combo(cmd.args.get("combo", ""))
+        if keys is None:
+            return True
+        norm = "+".join(str(cmd.args["combo"]).lower().replace(" ", "").split("+"))
+        return norm in IRREVERSIBLE_COMBOS or norm.endswith("+enter")
+    if cmd.action == "type":
+        return "\n" in str(cmd.args.get("text", ""))
+    return False
 
 
 def raw_coordinate_target(seen_el: Element, current: MarkedFrame) -> str | None:

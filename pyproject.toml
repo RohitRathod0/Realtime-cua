@@ -16,12 +16,15 @@ dependencies = [
     "httpx[http2]>=0.27",
     "uiautomation>=2.0; sys_platform == 'win32'",
     "pynput>=1.7",
+    "faster-whisper>=1.1",
+    "sounddevice>=0.4",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
+    "pywin32>=306; sys_platform == 'win32'",  # tests/fixtures/make_audio.py (SAPI TTS)
 ]
 
 [tool.setuptools.packages.find]

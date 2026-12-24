@@ -4,7 +4,7 @@ The four loops talk only through this object; none awaits another's work.
 
 | field           | writer          | readers          |
 | latest          | observe         | infer, execute   |  single slot, overwritten
-| intent          | listen / inject | infer, execute   |  text, version, is_final
+| intent          | listen / inject | infer, execute   |  text, version, is_final, stable
 | state_changed   | observe, listen, execute (stale drop) | infer |
 | inflight        | infer           | infer            |  the running stream task
 | actions         | infer           | execute          |  commands tagged frame + intent version
@@ -40,14 +40,16 @@ class Counters:
     stale_drops: int = 0
     version_drops: int = 0
     fired: int = 0
+    held: int = 0  # commands that waited for the final transcript
 
 
 class AgentState:
-    def __init__(self) -> None:
+    def __init__(self, min_stable: int = 2) -> None:
         self.latest: MarkedFrame | None = None
-        self.tracker = IntentTracker()
+        self.tracker = IntentTracker(min_stable)
         self.state_changed = asyncio.Event()
-        self.intent_changed = asyncio.Event()
+        self.intent_changed = asyncio.Event()  # version bump: cancel + drop
+        self.intent_settled = asyncio.Event()  # the intent became final or bumped: held commands re-check
         self.inflight: asyncio.Task | None = None
         self.inflight_count = 0
         self.actions: asyncio.Queue[QueuedCommand] = asyncio.Queue()
@@ -63,15 +65,22 @@ class AgentState:
         self.state_changed.set()
 
     def set_intent(self, text: str, is_final: bool) -> bool:
-        _, bumped = self.tracker.update(text, is_final)
+        before = self.tracker.intent
+        intent, bumped = self.tracker.update(text, is_final)
         if bumped:
             self.intent_changed.set()
             self.state_changed.set()
+            self.intent_settled.set()
+        elif intent.actionable and not before.actionable:
+            self.state_changed.set()  # same words, now stable or final: inference may start
+        if is_final and not bumped:
+            self.intent_settled.set()
         return bumped
 
     def clear_intent(self) -> None:
         self.tracker.clear()
         self.intent_changed.set()
+        self.intent_settled.set()
 
     def stream_opened(self, stream: int) -> None:
         self.inflight_count += 1

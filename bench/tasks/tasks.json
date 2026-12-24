@@ -18,5 +18,17 @@
     ],
     "shift_on_first_request_ms": 300,
     "max_steps": 3
+  },
+  "t5": {
+    "name": "Correction",
+    "page": "t5.html",
+    "title": "RCUA T5 Correction",
+    "instruction": "Open the settings, no, open the profile page",
+    "voice": "tests/fixtures/voice_correction.wav",
+    "success_flag": "profile_opened",
+    "fail_targets": [
+      "settings"
+    ],
+    "max_steps": 2
   }
 }

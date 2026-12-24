@@ -5,3 +5,6 @@ __pycache__/
 .venv/
 traces/
 .chrome-profile/
+
+# downloaded speech-to-text models
+.models/

@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from rcua.main import format_breakdown, inflight_from_trace, load_tasks, main, step_breakdown, task_success
+from rcua.main import (format_breakdown, inflight_from_trace, load_tasks, main, step_breakdown,
+                       task_success, voice_summary)
 
 BENCH = Path(__file__).resolve().parents[1] / "bench"
 
@@ -63,3 +64,40 @@ def test_inflight_from_trace():
     ev.append({"event": "request_sent", "t_ns": 4})
     ev.append({"event": "stream_end", "t_ns": 6})
     assert inflight_from_trace(ev) == 2
+
+
+def test_cli_rejects_missing_voice_wav(capsys):
+    with pytest.raises(SystemExit):
+        main(["--mode", "pipelined", "--task", "t5", "--voice", "no/such.wav"])
+    assert "no such WAV" in capsys.readouterr().err
+
+
+def test_t5_fails_if_settings_ever_opened():
+    t5 = load_tasks(BENCH)["t5"]
+    ok = {"flags": {"profile_opened": True}, "events": [{"action": "click", "target": "profile"}]}
+    both = {"flags": {"profile_opened": True, "settings_opened": True},
+            "events": [{"action": "click", "target": "settings"}, {"action": "click", "target": "profile"}]}
+    assert task_success(t5, ok) and not task_success(t5, both)
+
+
+def test_voice_summary_counts_streams_and_latency():
+    ms = 1_000_000
+    ev = [
+        {"event": "audio_source", "t_ns": 0},
+        {"event": "stt_partial", "t_ns": 1500 * ms, "audio_ms": 700.0, "compute_ms": 1400.0, "text": "Open the"},
+        {"event": "step_start", "t_ns": 1600 * ms, "step": 1, "speculative": True},
+        {"event": "intent_version", "t_ns": 1600 * ms, "version": 2, "text": "x", "is_final": False},
+        {"event": "stream_close", "t_ns": 2000 * ms, "step": 1, "outcome": "cancelled_intent"},
+        {"event": "exec_drop", "t_ns": 2000 * ms, "reason": "old_intent: v1 < v2"},
+        {"event": "stt_eou", "t_ns": 4800 * ms},
+        {"event": "stt_final", "t_ns": 6800 * ms, "text": "Open the profile page.", "compute_ms": 1300.0,
+         "reused_partial": False},
+        {"event": "step_start", "t_ns": 6801 * ms, "step": 2, "speculative": False},
+        {"event": "stream_close", "t_ns": 7300 * ms, "step": 2, "outcome": "complete"},
+        {"event": "first_action", "t_ns": 7400 * ms, "latency_ms": 600.0, "eou_latency_ms": 2600.0},
+    ]
+    v = voice_summary(ev)
+    assert v["final_ms"] == 6800 and v["eou_ms"] == 4800
+    assert v["streams_started"] == 2 and v["speculative_streams"] == 1 and v["streams_cancelled"] == 1
+    assert v["version_drops"] == 1 and v["final_to_first_action_ms"] == 600.0
+    assert v["partials"] == [(1500, 700.0, 1400.0, "Open the")]

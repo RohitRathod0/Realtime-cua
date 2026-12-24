@@ -15,7 +15,15 @@
              (staleness check, resolve by role + label, window clipping); a
              stale drop abandons the rest of that stream and sets
              ``state_changed`` to re-plan.
-    (listen  arrives with voice in Phase 6; text intents are injected.)
+    listen   (voice) partial transcripts update the intent; a version bump
+             cancels the stream and drops older commands. Inference starts
+             speculatively on a *stable* partial (same words twice running),
+             or on the final transcript. Commands that change something are
+             held until the final transcript (irreversible ones always;
+             reversible clicks too unless exec_clicks_on_partial), then run
+             if their version is still current. Only scroll/wait may run on
+             a partial. The last model call of a run is kept for the final.
+             Without voice, the instruction is injected as a final intent.
 
 Capture and UI Automation run in one dedicated worker thread (mss and COM
 objects stay in the thread that created them), so the event loop keeps
@@ -31,16 +39,18 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, AsyncIterator, Callable, Protocol
 
 from rcua import trace
 from rcua.agent_sequential import Model
 from rcua.capture import ChangeGate, Frame
 from rcua.config import Settings, get_settings
-from rcua.executor import Executor
+from rcua.executor import READ_ONLY_ACTIONS, Executor, is_irreversible
+from rcua.intent import normalise
 from rcua.marks import MarkedFrame, build_marks, render_marked
 from rcua.model_client import EncodedImage, ModelAPIError, encode_frame
 from rcua.state import AgentState, QueuedCommand
+from rcua.stt import SttEvent
 
 
 class Grabber(Protocol):
@@ -61,6 +71,8 @@ class PipelinedResult:
     stale_drops: int
     version_drops: int
     error: str | None = None
+    final_to_first_action_ms: float | None = None  # voice: clock starts at stt_final
+    eou_to_first_action_ms: float | None = None
     counters: dict[str, int] = field(default_factory=dict)
 
 
@@ -82,7 +94,7 @@ class PipelinedAgent:
         self.s = settings or get_settings()
         self.stop_check = stop_check
         self.on_model_request = on_model_request
-        self.state = AgentState()
+        self.state = AgentState(self.s.stt_min_stable_partials)
         self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="observe")
         self._grabber: Grabber | None = None
         self._finished = asyncio.Event()
@@ -95,6 +107,12 @@ class PipelinedAgent:
         self._stream_no = 0
         self._cancelled_streams: set[int] = set()
         self._step_exec: dict[int, dict[str, Any]] = {}
+        self._voice = False
+        self._t_eou: int | None = None
+        self._t_final: int | None = None
+        self._t_first_ns: int | None = None
+        self._last_outcome: str | None = None
+        self._burst_used = False
 
     # ------------------------------------------------------------------ helpers
 
@@ -168,6 +186,13 @@ class PipelinedAgent:
     async def _pace(self) -> None:
         if self._last_call_ns is None or self.s.model_min_interval_s <= 0:
             return
+        if self._last_outcome == "cancelled_intent" and not self._burst_used:
+            # the speaker corrected themselves: the replacement call goes out at
+            # once (2 calls ~5.8k tokens fit the 7k/min limit), once per burst
+            self._burst_used = True
+            trace.event("rate_pace_skipped", step=self._stream_no + 1, reason="after_correction")
+            return
+        self._burst_used = False
         wait = self.s.model_min_interval_s - (trace.now_ns() - self._last_call_ns) / 1e9
         if wait > 0:
             trace.event("rate_pace", step=self._stream_no + 1, wait_ms=round(wait * 1000, 1))
@@ -202,8 +227,13 @@ class PipelinedAgent:
             await st.state_changed.wait()
             if self._finished.is_set():
                 return
-            if not st.intent.active or st.latest is None:
+            if not st.intent.actionable or st.latest is None:
                 st.state_changed.clear()
+                continue
+            if self._voice and not st.intent.is_final and self._stream_no >= max_calls - 1:
+                st.state_changed.clear()  # the last call is kept for the final transcript
+                trace.event("speculation_skipped", reason="last_call_reserved",
+                            intent_version=st.intent.version)
                 continue
             if self._stream_no >= max_calls:
                 # out of model calls: let queued work finish, then stop
@@ -213,6 +243,8 @@ class PipelinedAgent:
             await self._pace()
             if self._finished.is_set():
                 return
+            if not st.intent.actionable:
+                continue  # the intent moved on while pacing
             st.state_changed.clear()  # changes from here on trigger the next stream
             mf = st.latest
             intent = st.intent
@@ -225,7 +257,8 @@ class PipelinedAgent:
             image = mf.encoded
             t1 = trace.now_ns()
             fm = mf.frame.meta
-            trace.event("step_start", step=n)
+            trace.event("step_start", step=n, intent_version=intent.version,
+                        speculative=not intent.is_final, text=intent.text)
             # capture stages ran in the background when the frame was accepted
             trace.event("step_capture", step=n, frame_id=mf.frame.frame_id, n_elements=len(mf.elements),
                         grab_ms=fm.get("grab_ms"), marks_ms=fm.get("marks_ms"),
@@ -264,6 +297,7 @@ class PipelinedAgent:
                     await asyncio.gather(task, return_exceptions=True)
                 st.inflight = None
                 st.stream_closed(n, outcome)
+                self._last_outcome = outcome
             trace.event("step_model", step=n, ms=_ms(t1, trace.now_ns()), outcome=outcome,
                         commands=[])  # commands are traced as cmd_queued
             if self._stream_no >= max_calls and not self._finished.is_set():
@@ -285,6 +319,9 @@ class PipelinedAgent:
         rec = self._step_exec.setdefault(q.stream, {"ms": 0.0, "results": [], "t_open": trace.now_ns()})
         if self._finished.is_set():
             return
+        held_ns = await self._hold_until_final(q)
+        if self._finished.is_set():
+            return
         if q.intent_version != st.intent.version:
             st.counters.version_drops += 1
             trace.event("exec_drop", action=q.cmd.action, step=q.stream,
@@ -304,15 +341,25 @@ class PipelinedAgent:
             current = await self._in_pool(self._fresh_view)
             st.latest = current
             rec["refresh_ms"] = rec.get("refresh_ms", 0.0) + _ms(t0, trace.now_ns())
-        r = self.executor.execute(q.cmd, q.seen, current)
+        if not st.intent.is_final and is_irreversible(q.cmd, q.seen):
+            # cannot happen after _hold_until_final; kept as the last line of defence
+            trace.event("exec_drop", action=q.cmd.action, step=q.stream, reason="irreversible_before_final")
+            rec["results"].append({"action": q.cmd.action, "status": "dropped", "reason": "irreversible_before_final"})
+            return
+        # time spent waiting for the speaker does not age the command
+        r = self.executor.execute(q.cmd, q.seen, current, now_ns=trace.now_ns() - held_ns)
         rec["ms"] += _ms(t0, trace.now_ns())
         rec["results"].append({"action": q.cmd.action, "status": r.status, "reason": r.reason})
         if r.status == "fired":
             st.counters.fired += 1
             if self._first_action_ms is None:
-                self._first_action_ms = _ms(self._t_run, trace.now_ns())
+                self._t_first_ns = trace.now_ns()
+                t0 = self._t_final if self._voice else self._t_run
+                self._first_action_ms = _ms(t0, self._t_first_ns) if t0 else None
                 trace.event("first_action", step=q.stream, action=q.cmd.action,
-                            latency_ms=self._first_action_ms)
+                            latency_ms=self._first_action_ms,
+                            clock="stt_final" if self._voice else "run_start",
+                            eou_latency_ms=_ms(self._t_eou, self._t_first_ns) if self._t_eou else None)
             if self.stop_check is not None:
                 ok = await asyncio.get_running_loop().run_in_executor(None, self.stop_check)
                 if ok:
@@ -328,6 +375,53 @@ class PipelinedAgent:
             trace.event("replan", step=q.stream, reason=r.reason)
             st.state_changed.set()
         self._end_step(q.stream)
+
+    def _needs_final(self, q: QueuedCommand) -> bool:
+        if q.cmd.action in READ_ONLY_ACTIONS:
+            return False
+        if is_irreversible(q.cmd, q.seen):
+            return True
+        return not self.s.exec_clicks_on_partial
+
+    async def _hold_until_final(self, q: QueuedCommand) -> int:
+        """Park a command made on a partial transcript until the transcript is
+        final (it then runs if its version is still current) or the version
+        moves on (it is then dropped). Returns the time held, in ns."""
+        st = self.state
+        if st.intent.is_final or not self._needs_final(q):
+            return 0
+        t0 = trace.now_ns()
+        st.counters.held += 1
+        trace.event("exec_hold", action=q.cmd.action, step=q.stream, intent_version=q.intent_version,
+                    irreversible=is_irreversible(q.cmd, q.seen))
+        while (st.intent.version == q.intent_version and not st.intent.is_final
+               and not self._finished.is_set()):
+            st.intent_settled.clear()
+            await st.intent_settled.wait()
+        held = trace.now_ns() - t0
+        trace.event("exec_release", action=q.cmd.action, step=q.stream, held_ms=round(held / 1e6, 1),
+                    intent_version=q.intent_version, current_version=st.intent.version,
+                    is_final=st.intent.is_final)
+        return held
+
+    async def listen(self, voice: AsyncIterator[SttEvent]) -> None:
+        """Feed transcripts into the intent until the first non-empty final."""
+        st = self.state
+        async for ev in voice:
+            if self._finished.is_set():
+                return
+            if ev.kind == "partial":
+                st.set_intent(ev.text, is_final=False)
+            elif ev.kind == "eou":
+                self._t_eou = ev.t_ns
+            elif ev.kind == "final":
+                if not normalise(ev.text):
+                    trace.event("voice_empty_final")
+                    continue
+                self._t_final = ev.t_ns
+                st.set_intent(ev.text, is_final=True)
+                trace.event("voice_final", text=ev.text, intent_version=st.intent.version)
+                return
 
     def _end_step(self, n: int) -> None:
         rec = self._step_exec.get(n)
@@ -354,17 +448,24 @@ class PipelinedAgent:
                 raise TimeoutError("no frame with element marks before the deadline")
             await asyncio.sleep(0.05)
 
-    async def run(self, instruction: str, max_steps: int | None = None,
-                  timeout_s: float | None = None) -> PipelinedResult:
+    async def run(self, instruction: str | None, max_steps: int | None = None,
+                  timeout_s: float | None = None,
+                  voice: AsyncIterator[SttEvent] | None = None) -> PipelinedResult:
+        """Text: ``instruction`` is injected as a final intent. Voice: transcripts
+        from ``voice`` drive the intent (``instruction`` is only traced)."""
         max_calls = max_steps or self.s.agent_max_steps
         timeout_s = timeout_s or self.s.pipelined_timeout_s
         if self._grabber is None:
             await self.wait_ready(self.s.page_ready_timeout_s)
         # instruction injection: the benchmark clock starts here
+        self._voice = voice is not None
         self._t_run = trace.event("run_start", mode="pipelined", instruction=instruction,
-                                  max_steps=max_calls)
-        self.state.set_intent(instruction, is_final=True)
+                                  max_steps=max_calls, voice=self._voice)
         tasks = [asyncio.create_task(self.infer(max_calls)), asyncio.create_task(self.execute())]
+        if voice is not None:
+            tasks.append(asyncio.create_task(self.listen(voice)))
+        else:
+            self.state.set_intent(instruction, is_final=True)
         try:
             await asyncio.wait_for(self._finished.wait(), timeout_s)
         except asyncio.TimeoutError:
@@ -375,17 +476,24 @@ class PipelinedAgent:
             for t in [*tasks, self._observe_task]:
                 t.cancel()
             await asyncio.gather(*tasks, self._observe_task, return_exceptions=True)
+            aclose = getattr(voice, "aclose", None)
+            if aclose is not None:
+                await aclose()
             close = getattr(self._grabber, "close", None)
             if close:
                 await self._in_pool(close)
             self._pool.shutdown(wait=False)
         c = self.state.counters
         total = _ms(self._t_run, trace.now_ns())
+        f_lat = _ms(self._t_final, self._t_first_ns) if self._t_final and self._t_first_ns else None
+        e_lat = _ms(self._t_eou, self._t_first_ns) if self._t_eou and self._t_first_ns else None
         trace.event("run_end", mode="pipelined", reason=self._reason, model_calls=self._requests,
                     first_action_ms=self._first_action_ms, total_ms=total, error=self._error,
                     max_inflight=c.max_inflight, stale_drops=c.stale_drops,
                     version_drops=c.version_drops, captured=c.captured, accepted=c.accepted,
-                    frames_sent=c.frames_sent)
+                    frames_sent=c.frames_sent, held=c.held, voice=self._voice,
+                    final_to_first_action_ms=f_lat, eou_to_first_action_ms=e_lat)
         return PipelinedResult(self._reason, self._requests, self._first_action_ms, total,
                                c.max_inflight, c.stale_drops, c.version_drops, self._error,
-                               dict(vars(c)))
+                               counters=dict(vars(c)), final_to_first_action_ms=f_lat,
+                               eou_to_first_action_ms=e_lat)

@@ -1,11 +1,15 @@
 """CLI: run one benchmark task with one agent.
 
     python -m rcua.main --mode sequential --task t1
+    python -m rcua.main --mode pipelined --task t5 --voice tests/fixtures/voice_correction.wav
+    python -m rcua.main --mode pipelined --task t1 --voice mic
 
 Starts the bench server (unless one is already up), opens the task page in
 the dedicated Chrome profile, runs the agent with the task's text
-instruction, checks success through the server's ``/state`` and prints a
-per-step timing breakdown read back from the trace.
+instruction (or, with ``--voice``, with speech: a WAV fixture played as if
+from the microphone, or the real microphone), checks success through the
+server's ``/state`` and prints a per-step timing breakdown read back from
+the trace. Voice runs time first action from the final transcript.
 """
 
 from __future__ import annotations
@@ -134,6 +138,82 @@ def format_breakdown(rows: list[dict[str, Any]]) -> str:
 # --------------------------------------------------------------------------- run
 
 
+def voice_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """STT and speculation facts of a voice run, from the trace."""
+    t0 = next((e["t_ns"] for e in events if e["event"] == "audio_source"), None)
+    rel = lambda e: round((e["t_ns"] - t0) / 1e6) if t0 is not None else None  # noqa: E731
+    partials = [(rel(e), e["audio_ms"], e["compute_ms"], e["text"]) for e in events
+                if e["event"] == "stt_partial"]
+    final = next((e for e in events if e["event"] == "stt_final"), None)
+    eou = next((e for e in events if e["event"] == "stt_eou"), None)
+    closes = [e for e in events if e["event"] == "stream_close"]
+    starts = [e for e in events if e["event"] == "step_start"]
+    first = next((e for e in events if e["event"] == "first_action"), None)
+    return {
+        "partials": partials,
+        "eou_ms": rel(eou) if eou else None,
+        "final_ms": rel(final) if final else None,
+        "final_text": final["text"] if final else None,
+        "final_compute_ms": final["compute_ms"] if final else None,
+        "final_reused_partial": final.get("reused_partial") if final else None,
+        "streams_started": len(starts),
+        "speculative_streams": sum(1 for e in starts if e.get("speculative")),
+        "streams_cancelled": sum(1 for e in closes if str(e["outcome"]).startswith("cancelled_intent")),
+        "intent_versions": [(e["version"], e["text"], e["is_final"]) for e in events
+                            if e["event"] == "intent_version"],
+        "held": sum(1 for e in events if e["event"] == "exec_hold"),
+        "version_drops": sum(1 for e in events if e["event"] == "exec_drop"
+                             and str(e.get("reason", "")).startswith("old_intent")),
+        "final_to_first_action_ms": first.get("latency_ms") if first else None,
+        "eou_to_first_action_ms": first.get("eou_latency_ms") if first else None,
+    }
+
+
+class Voice:
+    """Local streaming STT over a WAV fixture (paced like a mic) or the mic."""
+
+    def __init__(self, spec: str, s: Settings) -> None:
+        from rcua.stt import WhisperTranscriber
+
+        self.spec, self.s = spec, s
+        self.transcriber = WhisperTranscriber(s)
+        self._task: asyncio.Task | None = None
+
+    async def warm(self) -> None:
+        await asyncio.get_running_loop().run_in_executor(None, self.transcriber.warm)
+
+    def start(self):
+        """Start listening; returns an async iterator of SttEvent."""
+        from rcua.stt import SileroVAD, StreamingSTT, mic_source, wav_source
+
+        q: asyncio.Queue = asyncio.Queue()
+        stt = StreamingSTT(self.transcriber, SileroVAD(), q.put_nowait, self.s)
+        src = mic_source() if self.spec == "mic" else wav_source(self.spec, realtime=True)
+        self._task = asyncio.create_task(stt.run(src))
+
+        async def events():
+            while True:
+                yield await q.get()
+
+        return events()
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+
+async def first_final(events) -> str:
+    """The first non-empty final transcript (sequential mode waits for it)."""
+    from rcua.intent import normalise
+
+    async for ev in events:
+        if ev.kind == "final" and normalise(ev.text):
+            trace.event("voice_final", text=ev.text)
+            return ev.text
+    raise RuntimeError("audio ended without speech")
+
+
 def inflight_from_trace(events: list[dict[str, Any]]) -> int:
     """Most model requests open at once, from request_sent / stream_end pairs."""
     level = peak = 0
@@ -145,7 +225,7 @@ def inflight_from_trace(events: list[dict[str, Any]]) -> int:
 
 
 async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False,
-                   max_steps: int | None = None) -> dict[str, Any]:
+                   max_steps: int | None = None, voice: str | None = None) -> dict[str, Any]:
     from rcua import capture
     from rcua.agent_pipelined import PipelinedAgent
     from rcua.agent_sequential import SequentialAgent
@@ -155,6 +235,9 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
 
     task = load_tasks(s.bench_dir)[task_id]
     capture.set_dpi_aware()
+    listener = Voice(voice, s) if voice else None
+    if listener is not None:
+        await listener.warm()  # load whisper before the page opens (~17 s cold)
     ensure_server(s)
     _http().post(bench_url(s, "/reset"), json={"task": task_id})
 
@@ -186,13 +269,17 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
             await model.warm()
             agent = SequentialAgent(cap.grab, uia, model, executor, s, stop_check=stop,
                                     on_model_request=on_request)
-            result = await agent.run(task["instruction"], max_steps or task.get("max_steps"))
+            instruction = task["instruction"]
+            if listener is not None:  # sequential: act only on the final transcript
+                instruction = await first_final(listener.start())
+            result = await agent.run(instruction, max_steps or task.get("max_steps"))
         else:
             agent = PipelinedAgent(lambda: capture.WindowCapture.for_hwnd(hwnd), uia, model, executor, s,
                                    stop_check=stop, on_model_request=on_request)
             await agent.wait_ready(s.page_ready_timeout_s)
             await model.warm()
-            result = await agent.run(task["instruction"], max_steps or task.get("max_steps"))
+            result = await agent.run(task["instruction"], max_steps or task.get("max_steps"),
+                                     voice=listener.start() if listener is not None else None)
         time.sleep(0.3)  # let the page's last fetch land
         state = bench_state(s)
         success = task_success(task, state)
@@ -201,6 +288,8 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
                                                   if e.get("action") == "click"])
         return {"task": task_id, "mode": mode, "success": success, "result": result, "state": state}
     finally:
+        if listener is not None:
+            await listener.stop()
         await model.aclose()
         if cap is not None:
             cap.close()
@@ -215,7 +304,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--keep-open", action="store_true", help="leave the Chrome window open")
     ap.add_argument("--trace", type=Path, default=None)
+    ap.add_argument("--voice", default=None, metavar="WAV|mic",
+                    help="speak the instruction: a 16 kHz mono WAV played as if from the mic, or 'mic'")
     a = ap.parse_args(argv)
+    if a.voice and a.voice != "mic" and not Path(a.voice).is_file():
+        ap.error(f"no such WAV: {a.voice}")
 
     s = get_settings()
     if a.task not in load_tasks(s.bench_dir):
@@ -224,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     trace.configure(path)
     try:
-        out = asyncio.run(run_task(a.task, a.mode, s, a.keep_open, a.max_steps))
+        out = asyncio.run(run_task(a.task, a.mode, s, a.keep_open, a.max_steps, a.voice))
     finally:
         trace.close()
 
@@ -240,6 +333,9 @@ def main(argv: list[str] | None = None) -> int:
     opened = [e["inflight"] for e in events if e["event"] == "stream_open"]
     print(f"max_inflight_requests={inflight_from_trace(events)}"
           + (f" max_inflight_streams={max(opened)}" if opened else ""))
+    if a.voice:
+        for k, v in voice_summary(events).items():
+            print(f"voice.{k}={v}")
     if r.error:
         print(f"error={r.error}")
     print(f"trace={path}")

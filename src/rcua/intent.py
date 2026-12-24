@@ -11,9 +11,14 @@ Rule (``IntentTracker.update``):
 - on a partial transcript the last word may still be growing ("conti" ->
   "continue"), so only the *complete* words (all but the last) count;
   on a final transcript every word counts;
+- a partial that repeats the previous partial's words exactly
+  (``min_stable`` partials in a row) is *stable*: the speaker paused, so
+  every word counts, the last one included; speculative inference may
+  start on it;
 - the version bumps when the counted words differ from those of the
   current version, or when the transcript becomes final with different
-  words. Case, punctuation, fillers and a growing last word never bump.
+  words. Case, punctuation, fillers and a growing last word never bump,
+  and a final that says what the stable partial said does not either.
 """
 
 from __future__ import annotations
@@ -56,6 +61,12 @@ class Intent:
     is_final: bool = False
     t_ns: int = 0
     words: tuple[str, ...] = field(default=(), repr=False)
+    stable: bool = False  # the same partial came back min_stable times in a row
+
+    @property
+    def actionable(self) -> bool:
+        """Inference may start: final, or a stable partial (speculative)."""
+        return self.active and (self.is_final or self.stable)
 
     @property
     def active(self) -> bool:
@@ -66,22 +77,36 @@ class Intent:
 class IntentTracker:
     """Holds the current intent and applies the version-bump rule."""
 
-    def __init__(self) -> None:
+    def __init__(self, min_stable: int = 2) -> None:
         self.intent = Intent()
+        self.min_stable = min_stable
+        self._last_partial: tuple[str, ...] | None = None
+        self._repeats = 0
 
     def update(self, text: str, is_final: bool) -> tuple[Intent, bool]:
         """Feed a (partial or final) transcript; returns (intent, bumped)."""
-        words = committed_words(text, is_final)
+        full = tuple(normalise(text))
+        if is_final:
+            stable, words = True, full
+            self._last_partial, self._repeats = None, 0
+        else:
+            self._repeats = self._repeats + 1 if full == self._last_partial else 1
+            self._last_partial = full
+            stable = self._repeats >= self.min_stable and bool(full)
+            words = full if stable else committed_words(text, False)
         cur = self.intent
         bumped = words != cur.words
         version = cur.version + 1 if bumped else cur.version
-        self.intent = Intent(text, version, is_final, trace.now_ns(), words if bumped else cur.words)
+        self.intent = Intent(text, version, is_final, trace.now_ns(),
+                             words if bumped else cur.words, stable)
         if bumped:
-            trace.event("intent_version", version=version, text=text, is_final=is_final)
+            trace.event("intent_version", version=version, text=text, is_final=is_final,
+                        stable=stable)
         return self.intent, bumped
 
     def clear(self) -> Intent:
         """No active instruction (e.g. after ``done``); bumps so queued work is dropped."""
+        self._last_partial, self._repeats = None, 0
         self.intent = Intent("", self.intent.version + 1, True, trace.now_ns(), ())
         trace.event("intent_version", version=self.intent.version, text="", is_final=True)
         return self.intent

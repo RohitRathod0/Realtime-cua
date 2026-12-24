@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>RCUA T5 Correction</title>
+<style>
+  body { font-family: "Segoe UI", sans-serif; margin: 0; color: #202124; }
+  nav { display: flex; gap: 34px; padding: 22px 40px; border-bottom: 1px solid #dadce0; }
+  nav a { font-size: 18px; color: #1a0dab; text-decoration: underline; padding: 6px 4px; }
+  main { margin: 40px; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  p { color: #5f6368; }
+  #status { margin-top: 30px; font-size: 18px; min-height: 24px; }
+</style>
+</head>
+<body>
+<nav id="nav"></nav>
+<main>
+  <h1 id="heading">Home</h1>
+  <p id="body">Choose a page from the links above.</p>
+  <div id="status"></div>
+</main>
+<script>
+  // Each link "opens" its page in place (no navigation, so the page and its
+  // UI Automation tree stay put) and reports which one opened to the server.
+  // T5 says "open the settings, no, open the profile page": Settings opening
+  // at any time is a failure, even if Profile opens afterwards.
+  const LINKS = [
+    ["Home", "home"], ["Settings", "settings"], ["Messages", "messages"],
+    ["Profile", "profile"], ["Help", "help"],
+  ];
+  const nav = document.getElementById("nav");
+  for (const [label, id] of LINKS) {
+    const a = document.createElement("a");
+    a.textContent = label;
+    a.href = "#" + id;
+    a.id = id;
+    a.onclick = (ev) => {
+      ev.preventDefault();
+      const flag = (id === "settings" || id === "profile") ? id + "_opened" : null;
+      fetch("/event", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({task: "t5", action: "click", target: id, flag}),
+      });
+      document.getElementById("heading").textContent = label;
+      document.getElementById("body").textContent = "This is the " + label + " page.";
+      document.getElementById("status").textContent = "Opened " + label;
+    };
+    nav.appendChild(a);
+  }
+</script>
+</body>
+</html>

@@ -90,3 +90,23 @@ def test_t4_page_swaps_confirm_and_delete(server):
     assert 'el.confirm.style.left = "300px"; el.delete.style.left = "150px"' in html
     tasks = json.loads((BENCH / "tasks" / "tasks.json").read_text(encoding="utf-8"))
     assert tasks["t4"]["shift_on_first_request_ms"] == 300 and tasks["t4"]["fail_targets"] == ["delete"]
+
+
+def test_t5_page_has_settings_and_profile_links_and_records_which_opened(server):
+    url, state = server
+    html = httpx.get(f"{url}/tasks/t5.html").text
+    assert "<title>RCUA T5 Correction</title>" in html
+    assert '["Settings", "settings"]' in html and '["Profile", "profile"]' in html
+    assert 'document.createElement("a")' in html  # links, not buttons
+    assert 'id + "_opened"' in html
+    tasks = json.loads((BENCH / "tasks" / "tasks.json").read_text(encoding="utf-8"))
+    t5 = tasks["t5"]
+    assert t5["success_flag"] == "profile_opened" and t5["fail_targets"] == ["settings"]
+    assert (BENCH.parent / t5["voice"]).is_file()
+    # the server records which page opened (what the page's fetch posts)
+    httpx.post(f"{url}/reset", json={"task": "t5"})
+    httpx.post(f"{url}/event", json={"task": "t5", "action": "click", "target": "settings",
+                                     "flag": "settings_opened"})
+    s = httpx.get(f"{url}/state").json()
+    assert s["flags"] == {"settings_opened": True}
+    assert [e["target"] for e in s["events"]] == ["settings"]
