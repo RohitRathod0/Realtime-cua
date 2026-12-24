@@ -70,12 +70,23 @@ class Settings(BaseSettings):
         0.02, ge=0, le=1, description="Mean abs gray diff (0..1) to accept a frame"
     )
 
+    # --- element marks (set-of-marks) ---
+    marks_legible_px: int = Field(
+        512, gt=0, description="Mark tags stay readable when the frame's long side is this small"
+    )
+    marks_max_elements: int = Field(200, gt=0)
+    marks_min_size_px: int = Field(4, gt=0, description="Ignore elements thinner than this")
+
     # --- executor / staleness (hard problem 2) ---
     crop_size_px: int = Field(64, gt=0, description="Side of the staleness-check crop")
     crop_diff_threshold: float = Field(
         0.10, ge=0, le=1, description="Mean abs diff (0..1) above which a click is stale"
     )
     max_cmd_age_ms: int = Field(1500, gt=0, description="Commands older than this are dropped")
+    scroll_px_per_notch: int = Field(100, gt=0, description="Pixels one wheel notch scrolls")
+    exec_scroll_max_px: int = Field(5000, gt=0)
+    exec_wait_max_ms: int = Field(5000, gt=0)
+    exec_type_max_chars: int = Field(500, gt=0)
 
     # --- trace ---
     trace_path: Path = Path("traces/trace.jsonl")

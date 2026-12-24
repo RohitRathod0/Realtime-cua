@@ -19,7 +19,18 @@ OUT = Path(__file__).parent
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
-def page() -> np.ndarray:
+def layout(button_dx: int = 0, button_dy: int = 0) -> list[tuple[str, str, tuple[int, int, int, int]]]:
+    """Ground-truth interactive elements of ``page()``: (role, label, (x, y, w, h)) in image px."""
+    out = []
+    for i, label in enumerate(["Name", "Email", "Phone", "City"]):
+        out.append(("textbox", label, (180, 190 + i * 60, 421, 35)))
+    for i in range(12):
+        x, y = 60 + (i % 4) * 200 + button_dx, 460 + (i // 4) * 70 + button_dy
+        out.append(("button", f"Button {i + 1}", (x, y, 171, 45)))
+    return out
+
+
+def page(button_dx: int = 0, button_dy: int = 0) -> np.ndarray:
     img = np.full((H, W, 3), 255, np.uint8)
     cv2.rectangle(img, (0, 0), (W, 40), (222, 225, 230), -1)        # tab strip
     cv2.rectangle(img, (8, 6), (260, 40), (255, 255, 255), -1)      # active tab
@@ -34,7 +45,7 @@ def page() -> np.ndarray:
         cv2.rectangle(img, (180, y), (600, y + 34), (160, 160, 160), 1)
     colors = [(244, 133, 66), (200, 200, 200), (83, 168, 52), (53, 67, 234)]  # BGR: blue, grey, green, red
     for i in range(12):
-        x, y = 60 + (i % 4) * 200, 460 + (i // 4) * 70
+        x, y = 60 + (i % 4) * 200 + button_dx, 460 + (i // 4) * 70 + button_dy
         cv2.rectangle(img, (x, y), (x + 170, y + 44), colors[i % 4], -1)
         cv2.putText(img, f"Button {i + 1}", (x + 30, y + 29), FONT, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
     return img

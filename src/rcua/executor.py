@@ -1,0 +1,331 @@
+"""Validate, staleness-check, resolve marks and fire input into the Chrome window.
+
+For each command:
+
+1. ``valid()``   schema/action check, known mark, bounded arguments, and the
+                 target point must lie inside the target window.
+2. age           commands older than ``max_cmd_age_ms`` are dropped.
+3. resolve       the mark is looked up in the frame the model saw, then
+                 re-found by role + label in the *current* frame.
+4. staleness     a ``crop_size_px`` crop around the target in the current
+                 frame is compared with the same crop in the frame the model
+                 saw; above ``crop_diff_threshold`` the click is dropped.
+5. clip          the point must be inside the window and the window must be
+                 the one under the point (not covered); keys/typing need the
+                 window in the foreground.
+6. fire          through an ``InputBackend`` (pynput by default).
+
+Coordinates are physical screen pixels: the process is per-monitor DPI
+aware, so UI Automation rects, mss pixels and cursor positions agree at any
+display scaling.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import time
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+import cv2
+import numpy as np
+
+from rcua import trace
+from rcua.capture import Rect, set_dpi_aware, window_rect
+from rcua.config import Settings, get_settings
+from rcua.marks import Element, MarkedFrame, refind
+from rcua.parser import Command
+from rcua.prompt import validate_command
+
+# --------------------------------------------------------------------------- keys
+
+MODIFIERS = ("ctrl", "shift", "alt", "win")
+_ALIASES = {
+    "control": "ctrl", "cmd": "win", "meta": "win", "super": "win", "option": "alt",
+    "return": "enter", "escape": "esc", "del": "delete", "pgup": "page_up",
+    "pageup": "page_up", "pgdn": "page_down", "pagedown": "page_down",
+    "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+    "spacebar": "space", "bksp": "backspace", "ins": "insert",
+}
+NAMED_KEYS = {
+    "enter", "tab", "esc", "backspace", "delete", "space", "up", "down", "left", "right",
+    "home", "end", "page_up", "page_down", "insert", *(f"f{i}" for i in range(1, 13)),
+}
+
+
+def parse_combo(combo: str) -> list[str] | None:
+    """'Ctrl+Shift+T' -> ['ctrl', 'shift', 't']; None if any key is unknown.
+
+    At most one non-modifier key, and it comes last.
+    """
+    parts = [p.strip().lower() for p in combo.replace(" ", "").split("+")]
+    if not parts or any(not p for p in parts):
+        return None
+    keys = [_ALIASES.get(p, p) for p in parts]
+    *mods, main = keys
+    if any(m not in MODIFIERS for m in mods) or len(set(mods)) != len(mods):
+        return None
+    if main in MODIFIERS or main in NAMED_KEYS or (len(main) == 1 and main.isprintable()):
+        return keys
+    return None
+
+
+# --------------------------------------------------------------------------- input backends
+
+
+class InputBackend(Protocol):
+    def click(self, x: int, y: int, count: int = 1) -> None: ...
+    def type_text(self, text: str) -> None: ...
+    def key(self, keys: list[str]) -> None: ...
+    def scroll(self, x: int, y: int, dx_notches: int, dy_notches: int) -> None: ...
+
+
+class PynputBackend:
+    """Real mouse/keyboard via pynput (SendInput). Needs DPI awareness first."""
+
+    def __init__(self) -> None:
+        set_dpi_aware()
+        from pynput import keyboard, mouse
+
+        self._kb_mod, self._mouse_mod = keyboard, mouse
+        self.kb = keyboard.Controller()
+        self.mouse = mouse.Controller()
+
+    def _key(self, name: str):
+        K = self._kb_mod.Key
+        special = {"ctrl": K.ctrl, "shift": K.shift, "alt": K.alt, "win": K.cmd, "esc": K.esc}
+        if name in special:
+            return special[name]
+        if len(name) == 1:
+            return name
+        return getattr(K, name)
+
+    def click(self, x: int, y: int, count: int = 1) -> None:
+        self.mouse.position = (x, y)
+        self.mouse.click(self._mouse_mod.Button.left, count)
+
+    def type_text(self, text: str) -> None:
+        self.kb.type(text)
+
+    def key(self, keys: list[str]) -> None:
+        objs = [self._key(k) for k in keys]
+        for o in objs:
+            self.kb.press(o)
+        for o in reversed(objs):
+            self.kb.release(o)
+
+    def scroll(self, x: int, y: int, dx_notches: int, dy_notches: int) -> None:
+        self.mouse.position = (x, y)
+        # pynput: positive dy scrolls up; our schema: positive dy scrolls down.
+        self.mouse.scroll(dx_notches, -dy_notches)
+
+
+# --------------------------------------------------------------------------- window guard
+
+
+class WindowGuard:
+    """Keeps input inside one top-level window."""
+
+    _GA_ROOT = 2
+
+    def __init__(self, hwnd: int) -> None:
+        self.hwnd = hwnd
+        set_dpi_aware()
+
+    def rect(self) -> Rect:
+        return window_rect(self.hwnd)
+
+    def owns_point(self, x: int, y: int) -> bool:
+        """True if the window under (x, y) belongs to our window (not covered)."""
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        under = user32.WindowFromPoint(wintypes.POINT(x, y))
+        if not under:
+            return False
+        return int(user32.GetAncestor(under, self._GA_ROOT) or 0) == self.hwnd
+
+    def ensure_foreground(self) -> bool:
+        user32 = ctypes.windll.user32
+        if user32.GetForegroundWindow() == self.hwnd:
+            return True
+        user32.SetForegroundWindow(self.hwnd)
+        return user32.GetForegroundWindow() == self.hwnd
+
+
+# --------------------------------------------------------------------------- staleness
+
+
+def _gray(img: np.ndarray) -> np.ndarray:
+    if img.ndim == 2:
+        return img
+    return cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY if img.shape[2] == 4 else cv2.COLOR_BGR2GRAY)
+
+
+def crop_at(img: np.ndarray, x: int, y: int, size: int) -> np.ndarray:
+    """``size`` x ``size`` crop centred on image point (x, y), shifted to stay inside."""
+    h, w = img.shape[:2]
+    cw, ch = min(size, w), min(size, h)
+    x0 = min(max(x - cw // 2, 0), w - cw)
+    y0 = min(max(y - ch // 2, 0), h - ch)
+    return img[y0:y0 + ch, x0:x0 + cw]
+
+
+def crop_diff(
+    seen: MarkedFrame, seen_el: Element, current: MarkedFrame, cur_el: Element, size: int
+) -> float:
+    """Mean abs gray diff (0..1) between the target crop as seen and as it is now."""
+    sx, sy = seen_el.center
+    cx, cy = cur_el.center
+    a = crop_at(_gray(seen.frame.image), sx - seen.frame.rect.left, sy - seen.frame.rect.top, size)
+    b = crop_at(_gray(current.frame.image), cx - current.frame.rect.left, cy - current.frame.rect.top, size)
+    if a.shape != b.shape:
+        return 1.0
+    return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32)))) / 255.0
+
+
+# --------------------------------------------------------------------------- executor
+
+
+@dataclass
+class ExecResult:
+    status: str  # fired | dropped | done | waited
+    action: str
+    reason: str | None = None
+    point: tuple[int, int] | None = None
+    element: Element | None = None
+    diff: float | None = None
+
+    @property
+    def stale(self) -> bool:
+        """Dropped because the screen moved on: the caller should re-plan."""
+        return self.status == "dropped" and bool(self.reason) and self.reason.startswith("stale")
+
+
+_MARK_ACTIONS = ("click", "double_click")
+
+
+class Executor:
+    def __init__(
+        self,
+        guard: WindowGuard,
+        backend: InputBackend | None = None,
+        settings: Settings | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.s = settings or get_settings()
+        self.guard = guard
+        self.backend = backend if backend is not None else PynputBackend()
+        self.sleep = sleep
+
+    # ------------------------------------------------------------------ checks
+
+    def point_in_window(self, x: int, y: int, rect: Rect | None = None) -> bool:
+        r = rect or self.guard.rect()
+        return r.left <= x < r.right and r.top <= y < r.bottom
+
+    def valid(self, cmd: Command, seen: MarkedFrame) -> str | None:
+        """None if ``cmd`` may run against ``seen``, else the reason it may not."""
+        reason = validate_command({"action": cmd.action, **cmd.args})
+        if reason:
+            return reason
+        a = cmd.args
+        if cmd.action in _MARK_ACTIONS:
+            el = seen.element(a["mark"])
+            if el is None:
+                return f"unknown mark {a['mark']}"
+            if not self.point_in_window(*el.center):
+                return f"mark {a['mark']} at {el.center} is outside the target window"
+        elif cmd.action == "key":
+            if parse_combo(a["combo"]) is None:
+                return f"unknown key combo {a['combo']!r}"
+        elif cmd.action == "type":
+            if not a["text"]:
+                return "type: empty text"
+            if len(a["text"]) > self.s.exec_type_max_chars:
+                return "type: text too long"
+        elif cmd.action == "scroll":
+            if max(abs(a["dx"]), abs(a["dy"])) > self.s.exec_scroll_max_px:
+                return "scroll: too far"
+        elif cmd.action == "wait":
+            if not 0 <= a["ms"] <= self.s.exec_wait_max_ms:
+                return "wait: ms out of range"
+        return None
+
+    def resolve(self, mark: int, seen: MarkedFrame, current: MarkedFrame) -> tuple[Element, Element] | None:
+        """(element as seen, same element in the current frame) or None."""
+        old = seen.element(mark)
+        if old is None:
+            return None
+        new = refind(old, current.elements)
+        return (old, new) if new is not None else None
+
+    # ------------------------------------------------------------------ run
+
+    def _drop(self, cmd: Command, reason: str, **kw) -> ExecResult:
+        trace.event("exec_drop", action=cmd.action, index=cmd.index, reason=reason,
+                    **{k: v for k, v in kw.items() if k in ("diff", "mark")})
+        return ExecResult("dropped", cmd.action, reason, diff=kw.get("diff"))
+
+    def execute(self, cmd: Command, seen: MarkedFrame, current: MarkedFrame,
+                now_ns: int | None = None) -> ExecResult:
+        reason = self.valid(cmd, seen)
+        if reason:
+            return self._drop(cmd, f"invalid: {reason}")
+        age_ms = ((now_ns or trace.now_ns()) - cmd.t_ns) / 1e6
+        if age_ms > self.s.max_cmd_age_ms:
+            return self._drop(cmd, f"too_old: {age_ms:.0f} ms")
+
+        a = cmd.args
+        if cmd.action == "done":
+            trace.event("exec_done", index=cmd.index)
+            return ExecResult("done", "done")
+        if cmd.action == "wait":
+            self.sleep(a["ms"] / 1000)
+            return ExecResult("waited", "wait")
+
+        win = self.guard.rect()
+        point: tuple[int, int]
+        el = diff = None
+        if cmd.action in _MARK_ACTIONS:
+            pair = self.resolve(a["mark"], seen, current)
+            if pair is None:
+                return self._drop(cmd, "stale: element not found", mark=a["mark"])
+            old, el = pair
+            diff = crop_diff(seen, old, current, el, self.s.crop_size_px)
+            if diff > self.s.crop_diff_threshold:
+                return self._drop(cmd, f"stale: crop changed ({diff:.3f})", diff=round(diff, 4),
+                                  mark=a["mark"])
+            point = el.center
+        else:
+            point = (win.left + win.width // 2, win.top + win.height // 2)
+
+        if not self.point_in_window(*point, win):
+            return self._drop(cmd, f"outside_window: {point}")
+        if cmd.action in ("type", "key"):
+            if not self.guard.ensure_foreground():
+                return self._drop(cmd, "not_foreground")
+        elif not self.guard.owns_point(*point):
+            return self._drop(cmd, f"occluded: {point}")
+
+        t0 = trace.now_ns()
+        if cmd.action in _MARK_ACTIONS:
+            self.backend.click(*point, count=2 if cmd.action == "double_click" else 1)
+        elif cmd.action == "type":
+            self.backend.type_text(a["text"])
+        elif cmd.action == "key":
+            self.backend.key(parse_combo(a["combo"]) or [])
+        elif cmd.action == "scroll":
+            n = self.s.scroll_px_per_notch
+            to_notches = lambda px: 0 if px == 0 else (1 if px > 0 else -1) * max(1, round(abs(px) / n))
+            self.backend.scroll(*point, to_notches(a["dx"]), to_notches(a["dy"]))
+        t1 = trace.now_ns()
+        trace.event(
+            "exec_fire", action=cmd.action, index=cmd.index, x=point[0], y=point[1],
+            mark=a.get("mark"), label=el.label if el else None, diff=diff,
+            seen_frame=seen.frame.frame_id, current_frame=current.frame.frame_id,
+            age_ms=round(age_ms, 2), input_ms=round((t1 - t0) / 1e6, 2),
+        )
+        return ExecResult("fired", cmd.action, point=point, element=el, diff=diff)
