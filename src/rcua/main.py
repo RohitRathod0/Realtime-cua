@@ -173,21 +173,21 @@ class Voice:
     """Local streaming STT over a WAV fixture (paced like a mic) or the mic."""
 
     def __init__(self, spec: str, s: Settings) -> None:
-        from rcua.stt import WhisperTranscriber
+        from rcua.stt import VoskEngine
 
         self.spec, self.s = spec, s
-        self.transcriber = WhisperTranscriber(s)
+        self.engine = VoskEngine(s)
         self._task: asyncio.Task | None = None
 
     async def warm(self) -> None:
-        await asyncio.get_running_loop().run_in_executor(None, self.transcriber.warm)
+        await asyncio.get_running_loop().run_in_executor(None, self.engine.warm)
 
     def start(self):
         """Start listening; returns an async iterator of SttEvent."""
-        from rcua.stt import SileroVAD, StreamingSTT, mic_source, wav_source
+        from rcua.stt import StreamingSTT, WebRtcVAD, mic_source, wav_source
 
         q: asyncio.Queue = asyncio.Queue()
-        stt = StreamingSTT(self.transcriber, SileroVAD(), q.put_nowait, self.s)
+        stt = StreamingSTT(self.engine, WebRtcVAD(self.s), q.put_nowait, self.s)
         src = mic_source() if self.spec == "mic" else wav_source(self.spec, realtime=True)
         self._task = asyncio.create_task(stt.run(src))
 
@@ -237,7 +237,7 @@ async def run_task(task_id: str, mode: str, s: Settings, keep_open: bool = False
     capture.set_dpi_aware()
     listener = Voice(voice, s) if voice else None
     if listener is not None:
-        await listener.warm()  # load whisper before the page opens (~17 s cold)
+        await listener.warm()  # load the speech model before the page opens
     ensure_server(s)
     _http().post(bench_url(s, "/reset"), json={"task": task_id})
 

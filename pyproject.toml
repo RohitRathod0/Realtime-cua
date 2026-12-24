@@ -16,7 +16,8 @@ dependencies = [
     "httpx[http2]>=0.27",
     "uiautomation>=2.0; sys_platform == 'win32'",
     "pynput>=1.7",
-    "faster-whisper>=1.1",
+    "vosk>=0.3.45",
+    "webrtcvad-wheels>=2.0.11",
     "sounddevice>=0.4",
 ]
 

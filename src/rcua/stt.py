@@ -1,30 +1,35 @@
 """Local streaming speech-to-text: partials, end of utterance, final.
 
-faster-whisper runs on the CPU (int8). Whisper is not a streaming model, so
-partials come from re-transcribing the utterance's rolling audio buffer:
+Vosk (Kaldi, small English model) runs on the CPU and is a true streaming
+recogniser: each ~100 ms chunk of audio updates its hypothesis in about a
+millisecond, so partials cost nothing to produce.
 
-    audio (16 kHz mono float32, any chunk size)
-      -> streaming Silero VAD, one 32 ms window at a time
-           speech start: probability >= on-threshold for 2 windows
-           end of utterance: probability < off-threshold for stt_eou_silence_ms
-      -> partial: every stt_partial_interval_ms of speech audio, if no
-         transcription is running, transcribe [utterance start .. now]
-      -> final at end of utterance: the latest partial if its audio already
-         covers all the speech, otherwise one more transcription
+    audio (16 kHz mono, any chunk size)
+      -> webrtcvad, one 30 ms frame at a time
+           speech start: stt_speech_start_frames speech frames in a row
+           end of utterance: stt_eou_silence_ms of non-speech frames
+      -> Vosk, stt_chunk_ms of audio at a time (all audio, speech or not)
+      -> partial: every stt_partial_interval_ms of audio while speaking, the
+         recogniser's current hypothesis (Vosk's PartialResult); a steady
+         cadence, so an unchanged hypothesis across a pause repeats, which is
+         what the intent tracker's "stable" rule looks for
+      -> final at end of utterance: Vosk's FinalResult, joined to any segment
+         Vosk's own endpointer already closed mid-utterance (traced as
+         stt_engine_endpoint)
 
-Scheduling is by *audio* time, so a fixture can be fed faster than real
-time in tests; transcription runs on one worker thread. Every event is
-traced: stt_speech_start, stt_partial, stt_eou, stt_final.
+End of utterance is our VAD's, not Vosk's endpointer: on the fixtures Vosk
+closes a segment ~0.8-0.95 s after speech ends, our 500 ms rule fires ~0.6 s
+after (webrtcvad hangs on ~0.1 s). The fixture's comma pauses are <= 0.33 s.
 
-The audio itself comes from ``wav_source`` (a fixture, paced like a mic) or
+Every event is traced: stt_speech_start, stt_partial, stt_eou, stt_final.
+The audio comes from ``wav_source`` (a fixture, paced like a mic) or
 ``mic_source`` (sounddevice).
 """
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-import os
+import json
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,14 +41,17 @@ from rcua import trace
 from rcua.config import Settings, get_settings
 
 RATE = 16000
-WINDOW = 512  # Silero VAD window at 16 kHz (32 ms)
-CONTEXT = 64
+FRAME = 480  # webrtcvad frame: 30 ms at 16 kHz
 
 
-def _allow_duplicate_openmp() -> None:
-    # Anaconda's MKL and CTranslate2 each ship libiomp5md.dll; without this
-    # the second load aborts the process (OMP error #15).
-    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+def _ms(samples: int) -> float:
+    return round(samples * 1000 / RATE, 1)
+
+
+def to_pcm16(chunk: np.ndarray) -> np.ndarray:
+    if chunk.dtype == np.int16:
+        return chunk
+    return (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
 
 
 # --------------------------------------------------------------------------- events
@@ -59,15 +67,39 @@ class SttEvent:
     seq: int = 0
 
 
-# --------------------------------------------------------------------------- engines
+# --------------------------------------------------------------------------- engine
 
 
-class Transcriber(Protocol):
-    def __call__(self, audio: np.ndarray) -> str: ...
+class RecognizerStream(Protocol):
+    def accept(self, pcm: bytes) -> bool: ...  # True: the engine closed a segment
+    def partial(self) -> str: ...
+    def result(self) -> str: ...  # the segment just closed
+    def final(self) -> str: ...  # flush the rest and reset
 
 
-class WhisperTranscriber:
-    """faster-whisper on the CPU; greedy, no timestamps, English only."""
+class Engine(Protocol):
+    def stream(self) -> RecognizerStream: ...
+
+
+class VoskStream:
+    def __init__(self, recognizer) -> None:
+        self.r = recognizer
+
+    def accept(self, pcm: bytes) -> bool:
+        return bool(self.r.AcceptWaveform(pcm))
+
+    def partial(self) -> str:
+        return json.loads(self.r.PartialResult()).get("partial", "")
+
+    def result(self) -> str:
+        return json.loads(self.r.Result()).get("text", "")
+
+    def final(self) -> str:
+        return json.loads(self.r.FinalResult()).get("text", "")
+
+
+class VoskEngine:
+    """Vosk small English model, loaded once from ``stt_model_dir``."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.s = settings or get_settings()
@@ -76,53 +108,42 @@ class WhisperTranscriber:
     @property
     def model(self):
         if self._model is None:
-            _allow_duplicate_openmp()
-            from faster_whisper import WhisperModel
+            import vosk
 
-            # a project-local download dir: Hugging Face's cache needs symlinks,
-            # which Windows only allows in developer mode or as admin
-            self._model = WhisperModel(
-                self.s.stt_model, device="cpu", compute_type=self.s.stt_compute_type,
-                cpu_threads=self.s.stt_cpu_threads, download_root=str(self.s.stt_model_dir),
-            )
+            vosk.SetLogLevel(-1)
+            path = Path(self.s.stt_model_dir)
+            if not path.is_dir():
+                raise FileNotFoundError(
+                    f"Vosk model not found at {path}; see README (setup) for the download step")
+            self._model = vosk.Model(str(path))
         return self._model
 
-    def __call__(self, audio: np.ndarray) -> str:
-        segments, _ = self.model.transcribe(
-            audio, language="en", beam_size=1, without_timestamps=True,
-            condition_on_previous_text=False, vad_filter=False,
-        )
-        return " ".join(s.text.strip() for s in segments).strip()
+    def stream(self) -> VoskStream:
+        import vosk
+
+        return VoskStream(vosk.KaldiRecognizer(self.model, RATE))
 
     def warm(self) -> float:
-        """Load the model and run it once (the first call is much slower)."""
+        """Load the model and decode a little silence (the first chunk is slow)."""
         t0 = trace.now_ns()
-        self(np.zeros(RATE, np.float32))
+        st = self.stream()
+        st.accept(np.zeros(RATE // 2, np.int16).tobytes())
+        st.final()
         ms = round((trace.now_ns() - t0) / 1e6, 1)
-        trace.event("stt_warmup", model=self.s.stt_model, ms=ms)
+        trace.event("stt_warmup", engine="vosk", model=Path(self.s.stt_model_dir).name, ms=ms)
         return ms
 
 
-class SileroVAD:
-    """Speech probability per 32 ms window (faster-whisper's bundled model)."""
+class WebRtcVAD:
+    """Speech / non-speech per 30 ms frame."""
 
-    def __init__(self) -> None:
-        _allow_duplicate_openmp()
-        from faster_whisper.vad import get_vad_model
+    def __init__(self, settings: Settings | None = None) -> None:
+        import webrtcvad
 
-        self._session = get_vad_model().session
-        self._context = np.zeros(CONTEXT, np.float32)
+        self._vad = webrtcvad.Vad((settings or get_settings()).stt_vad_aggressiveness)
 
-    def reset(self) -> None:
-        self._context = np.zeros(CONTEXT, np.float32)
-
-    def __call__(self, window: np.ndarray) -> float:
-        x = np.concatenate([self._context, window.astype(np.float32)])[None, :]
-        h = np.zeros((1, 1, 128), np.float32)
-        c = np.zeros((1, 1, 128), np.float32)
-        out, _, _ = self._session.run(None, {"input": x, "h": h, "c": c})
-        self._context = window[-CONTEXT:].astype(np.float32)
-        return float(np.asarray(out).reshape(-1)[0])
+    def __call__(self, frame: np.ndarray) -> bool:
+        return self._vad.is_speech(to_pcm16(frame).tobytes(), RATE)
 
 
 # --------------------------------------------------------------------------- streaming
@@ -133,152 +154,169 @@ class StreamingSTT:
 
     def __init__(
         self,
-        transcribe: Transcriber,
-        vad: Callable[[np.ndarray], float],
+        engine: Engine,
+        vad: Callable[[np.ndarray], bool],
         emit: Callable[[SttEvent], None],
         settings: Settings | None = None,
-        blocking_partials: bool = False,
     ) -> None:
         self.s = settings or get_settings()
-        self.blocking_partials = blocking_partials
-        self.transcribe = transcribe
+        self.engine = engine
         self.vad = vad
         self.emit = emit
-        self._pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="stt")
-        self._audio = np.zeros(0, np.float32)  # everything heard so far
-        self._pending = np.zeros(0, np.float32)  # not yet run through the VAD
-        self._pos = 0  # samples consumed by the VAD
-        self._reset_utterance()
+        self._rec = engine.stream()
+        self._chunk = int(RATE * self.s.stt_chunk_ms / 1000)
+        self._interval = int(RATE * self.s.stt_partial_interval_ms / 1000)
+        self._pending = np.zeros(0, np.int16)  # not yet through the VAD
+        self._rec_buf: list[np.ndarray] = []  # through the VAD, not yet given to the engine
+        self._rec_len = 0
+        self._pos = 0  # samples through the VAD
         self._seq = 0
+        self.chunk_ms: list[float] = []  # engine time per chunk
+        self._reset_utterance()
 
     def _reset_utterance(self) -> None:
         self._in_speech = False
         self._speech_run = 0
         self._silence = 0
-        self._utt_start = 0
         self._speech_end = 0
         self._last_partial_pos = 0
-        self._partial_task: asyncio.Task | None = None
-        self._last_partial: tuple[int, str, float] | None = None  # (covers up to sample, text, ms)
+        self._segments: list[str] = []
         self._eou_ns = 0
-
-    @staticmethod
-    def _ms(samples: int) -> float:
-        return round(samples * 1000 / RATE, 1)
 
     def _event(self, kind: str, text: str, audio_samples: int, compute_ms: float | None = None,
                **extra) -> SttEvent:
         self._seq += 1
-        ev = SttEvent(kind, text, trace.now_ns(), self._ms(audio_samples), compute_ms, self._seq)
+        ev = SttEvent(kind, text, trace.now_ns(), _ms(audio_samples), compute_ms, self._seq)
         trace.event(f"stt_{kind}", text=text, audio_ms=ev.audio_ms, compute_ms=compute_ms,
                     seq=ev.seq, **extra)
         self.emit(ev)
         return ev
 
-    async def _run_transcribe(self, start: int, end: int) -> tuple[str, float]:
-        audio = self._audio[start:end].copy()
+    def _text(self, tail: str) -> str:
+        return " ".join(t for t in (*self._segments, tail) if t)
+
+    def _accept(self) -> float:
+        """Give the buffered audio to the engine; returns engine ms."""
+        if not self._rec_len:
+            return 0.0
+        pcm = np.concatenate(self._rec_buf).tobytes()
+        self._rec_buf, self._rec_len = [], 0
         t0 = trace.now_ns()
-        text = await asyncio.get_running_loop().run_in_executor(self._pool, self.transcribe, audio)
-        return text, round((trace.now_ns() - t0) / 1e6, 1)
+        closed = self._rec.accept(pcm)
+        ms = (trace.now_ns() - t0) / 1e6
+        self.chunk_ms.append(ms)
+        if closed:
+            seg = self._rec.result()
+            trace.event("stt_engine_endpoint", text=seg, audio_ms=_ms(self._pos),
+                        in_speech=self._in_speech)
+            if seg and self._in_speech:
+                self._segments.append(seg)
+        return ms
 
-    async def _partial(self, start: int, end: int) -> None:
-        text, ms = await self._run_transcribe(start, end)
-        self._last_partial = (end, text, ms)
-        if self._in_speech and text:  # once end of utterance fired, it feeds the final instead
-            self._event("partial", text, end, ms)
+    def _maybe_partial(self, engine_ms: float) -> None:
+        if not self._in_speech or self._pos - self._last_partial_pos < self._interval:
+            return
+        self._last_partial_pos = self._pos
+        t0 = trace.now_ns()
+        text = self._text(self._rec.partial())
+        if text:
+            self._event("partial", text, self._pos,
+                        round(engine_ms + (trace.now_ns() - t0) / 1e6, 2))
 
-    async def _finalize(self, eou_pos: int) -> None:
-        self._in_speech = False  # no partial is emitted from here on
+    def _finalize(self) -> None:
         self._eou_ns = trace.now_ns()
-        self._event("eou", "", eou_pos, speech_end_ms=self._ms(self._speech_end))
-        if self._partial_task is not None:
-            # a partial still running may already cover all the speech
-            await asyncio.gather(self._partial_task, return_exceptions=True)
-        last = self._last_partial
-        reuse = last is not None and bool(last[1]) and last[0] >= self._speech_end
-        if reuse:
-            text, ms = last[1], last[2]  # compute of the partial it reuses
-        else:
-            end = min(len(self._audio), self._speech_end + int(0.2 * RATE))
-            text, ms = await self._run_transcribe(self._utt_start, end)
-        self._event("final", text, eou_pos, ms, reused_partial=reuse,
-                    since_eou_ms=round((trace.now_ns() - self._eou_ns) / 1e6, 1))
+        self._event("eou", "", self._pos, speech_end_ms=_ms(self._speech_end))
+        t0 = trace.now_ns()
+        self._accept()  # the audio up to here
+        text = self._text(self._rec.final())  # FinalResult also resets the recogniser
+        ms = round((trace.now_ns() - t0) / 1e6, 2)
+        med = float(np.median(self.chunk_ms)) if self.chunk_ms else None
+        self._event("final", text, self._pos, ms,
+                    since_eou_ms=round((trace.now_ns() - self._eou_ns) / 1e6, 2),
+                    segments=len(self._segments),
+                    chunk_ms_median=round(med, 3) if med is not None else None,
+                    chunk_ms_max=round(max(self.chunk_ms), 3) if self.chunk_ms else None)
         self._reset_utterance()
 
-    async def feed(self, chunk: np.ndarray) -> None:
+    def feed(self, chunk: np.ndarray) -> None:
         """Consume audio (float32 in [-1, 1] or int16)."""
-        if chunk.dtype == np.int16:
-            chunk = chunk.astype(np.float32) / 32768.0
-        self._audio = np.concatenate([self._audio, chunk.astype(np.float32)])
-        self._pending = np.concatenate([self._pending, chunk.astype(np.float32)])
+        self._pending = np.concatenate([self._pending, to_pcm16(chunk)])
         s = self.s
-        while len(self._pending) >= WINDOW:
-            win, self._pending = self._pending[:WINDOW], self._pending[WINDOW:]
-            p = self.vad(win)
-            self._pos += WINDOW
+        n_frames = len(self._pending) // FRAME
+        for k in range(n_frames):
+            frame = self._pending[k * FRAME:(k + 1) * FRAME]
+            speech = self.vad(frame)
+            self._pos += FRAME
+            self._rec_buf.append(frame)
+            self._rec_len += FRAME
+            if self._rec_len >= self._chunk:
+                self._maybe_partial(self._accept())
             if not self._in_speech:
-                self._speech_run = self._speech_run + 1 if p >= s.stt_vad_on else 0
-                if self._speech_run >= 2:
+                self._speech_run = self._speech_run + 1 if speech else 0
+                if self._speech_run >= s.stt_speech_start_frames:
                     self._in_speech = True
-                    self._utt_start = max(0, self._pos - 2 * WINDOW - int(s.stt_preroll_ms * RATE / 1000))
                     self._speech_end = self._pos
-                    self._last_partial_pos = self._utt_start
+                    self._last_partial_pos = self._pos
                     self._event("speech_start", "", self._pos)
                 continue
-            if p >= s.stt_vad_off:
+            if speech:
                 self._silence = 0
                 self._speech_end = self._pos
             else:
-                self._silence += WINDOW
+                self._silence += FRAME
                 if self._silence * 1000 / RATE >= s.stt_eou_silence_ms:
-                    await self._finalize(self._pos)
-                    continue
-            due = self._pos - self._last_partial_pos >= s.stt_partial_interval_ms * RATE / 1000
-            busy = self._partial_task is not None and not self._partial_task.done()
-            if due and not busy:
-                self._last_partial_pos = self._pos
-                job = self._partial(self._utt_start, self._pos)
-                if self.blocking_partials:
-                    await job  # audio waits for compute (deterministic tests)
-                else:
-                    self._partial_task = asyncio.create_task(job)
+                    self._finalize()
+        self._pending = self._pending[n_frames * FRAME:]
 
-    async def flush(self) -> None:
+    def flush(self) -> None:
         """End of the audio stream: finish an utterance still in progress."""
         if self._in_speech:
-            await self._finalize(self._pos)
+            self._finalize()
 
     async def run(self, source: AsyncIterator[np.ndarray]) -> None:
-        try:
-            async for chunk in source:
-                await self.feed(chunk)
-                await asyncio.sleep(0)  # let a finished partial report before more audio
-            await self.flush()
-        finally:
-            self._pool.shutdown(wait=False)
+        async for chunk in source:
+            self.feed(chunk)
+            await asyncio.sleep(0)
+        self.flush()
 
 
 # --------------------------------------------------------------------------- audio sources
 
 
 def read_wav(path: str | Path) -> np.ndarray:
+    """16 kHz mono 16-bit PCM WAV -> float32 in [-1, 1]."""
     with wave.open(str(path), "rb") as w:
         if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
             raise ValueError(f"{path}: need 16 kHz mono 16-bit PCM")
         return np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
 
 
-async def wav_source(path: str | Path, realtime: bool = True, chunk_ms: int = 32,
+def speech_bounds_ms(audio: np.ndarray, threshold: float = 0.01, block_ms: int = 10) -> tuple[int, int]:
+    """(start, end) of speech in a clean recording: first/last 10 ms block whose
+    RMS exceeds ``threshold`` of full scale. The fixtures' ground truth."""
+    blk = RATE * block_ms // 1000
+    n = len(audio) // blk
+    rms = np.sqrt(np.mean(audio[:n * blk].reshape(n, blk).astype(np.float64) ** 2, axis=1))
+    idx = np.flatnonzero(rms > threshold)
+    if not len(idx):
+        return 0, 0
+    return int(idx[0] * block_ms), int((idx[-1] + 1) * block_ms)
+
+
+async def wav_source(path: str | Path, realtime: bool = True, chunk_ms: int = 100,
                      tail_silence_s: float = 1.0) -> AsyncIterator[np.ndarray]:
     """Play a WAV fixture as if it came from the mic: fixed-size chunks, paced
-    by the wall clock (``realtime``), then silence so end of utterance fires."""
+    by the wall clock (``realtime``), then silence so end of utterance fires.
+    The ``audio_source`` trace event marks audio time 0 and carries the
+    fixture's true speech bounds."""
     audio = read_wav(path)
+    start, end = speech_bounds_ms(audio)
     audio = np.concatenate([audio, np.zeros(int(tail_silence_s * RATE), np.float32)])
     step = int(RATE * chunk_ms / 1000)
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     trace.event("audio_source", kind="wav", path=str(path), seconds=round(len(audio) / RATE, 2),
-                realtime=realtime)
+                realtime=realtime, speech_start_ms=start, speech_end_ms=end)
     for i in range(0, len(audio), step):
         if realtime:
             delay = t0 + i / RATE - loop.time()
@@ -287,8 +325,8 @@ async def wav_source(path: str | Path, realtime: bool = True, chunk_ms: int = 32
         yield audio[i:i + step]
 
 
-async def mic_source(chunk_ms: int = 32, device: int | str | None = None) -> AsyncIterator[np.ndarray]:
-    """The default microphone, 16 kHz mono float32, until cancelled."""
+async def mic_source(chunk_ms: int = 100, device: int | str | None = None) -> AsyncIterator[np.ndarray]:
+    """The default microphone, 16 kHz mono int16, until cancelled."""
     import sounddevice as sd
 
     loop = asyncio.get_running_loop()
@@ -298,7 +336,7 @@ async def mic_source(chunk_ms: int = 32, device: int | str | None = None) -> Asy
         loop.call_soon_threadsafe(q.put_nowait, indata[:, 0].copy())
 
     trace.event("audio_source", kind="mic", device=device)
-    with sd.InputStream(samplerate=RATE, channels=1, dtype="float32", device=device,
+    with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", device=device,
                         blocksize=int(RATE * chunk_ms / 1000), callback=callback):
         while True:
             yield await q.get()

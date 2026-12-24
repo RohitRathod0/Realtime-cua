@@ -91,18 +91,17 @@ class Settings(BaseSettings):
     exec_wait_max_ms: int = Field(5000, gt=0)
     exec_type_max_chars: int = Field(500, gt=0)
 
-    # --- speech-to-text (local faster-whisper, CPU) ---
-    stt_model: str = Field("base.en", description="base.en: correct on both fixtures, ~3x faster than small.en here")
-    stt_compute_type: str = "int8"
-    stt_cpu_threads: int = Field(4, gt=0, description="4 was fastest on the 4P+4E dev CPU")
-    stt_model_dir: Path = Path(".models/whisper")
+    # --- speech-to-text (local Vosk, streaming, CPU) ---
+    stt_model_dir: Path = Path(".models/vosk-model-small-en-us-0.15")
+    stt_chunk_ms: int = Field(100, gt=0, description="Audio handed to Vosk per call")
     stt_partial_interval_ms: int = Field(
-        300, gt=0, description="Audio between partials; a partial waits if one is still running"
+        300, gt=0, description="Audio between partials (Vosk's current hypothesis)"
     )
-    stt_eou_silence_ms: int = Field(700, gt=0, description="VAD silence that ends the utterance")
-    stt_vad_on: float = Field(0.5, ge=0, le=1, description="Speech probability that starts speech")
-    stt_vad_off: float = Field(0.35, ge=0, le=1, description="Below this a window counts as silence")
-    stt_preroll_ms: int = Field(200, ge=0, description="Audio kept before the detected speech start")
+    stt_eou_silence_ms: int = Field(
+        500, gt=0, description="VAD silence that ends the utterance; fixture comma pauses are <= 0.33 s"
+    )
+    stt_vad_aggressiveness: int = Field(3, ge=0, le=3, description="webrtcvad mode")
+    stt_speech_start_frames: int = Field(2, ge=1, description="30 ms speech frames in a row that start speech")
     stt_min_stable_partials: int = Field(
         2, ge=1, description="Speculative inference starts once a partial repeats this many times"
     )

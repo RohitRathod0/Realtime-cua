@@ -156,7 +156,7 @@ Python 3.12 with asyncio, one process, on Windows 11, driving a dedicated Chrome
 | Element marks | `Windows UI Automation via uiautomation (window rect + element tree)`; no fallback (`marks_empty` is traced and the frame is skipped) | Gives role + label so marks survive layout shifts |
 | Input | `pynput` | Mouse + keyboard events; coordinates are correct once the process is DPI aware |
 | Audio | `sounddevice` | 16 kHz mono stream |
-| Speech-to-text | Deepgram streaming (partials + end-of-utterance); local fallback `faster-whisper` | Partials are needed for mid-sentence correction |
+| Speech-to-text | `vosk` (local, streaming; small English model), partials every 300 ms of audio; end of utterance from `webrtcvad` after 500 ms of silence | Partials are needed for mid-sentence correction; Vosk updates its hypothesis per 100 ms chunk in a few ms on CPU. `faster-whisper` was tried and rejected: Whisper always encodes a 30 s window, so each partial cost 1.4–2.5 s on CPU |
 | Model | Gemini Flash (latest) via streaming API, minimal thinking | Fast, multimodal, streams, supports context caching |
 | HTTP | `httpx` async with HTTP/2 keep-alive | Persistent connection |
 | Config | `pydantic-settings` + `.env` | All thresholds in one place |
