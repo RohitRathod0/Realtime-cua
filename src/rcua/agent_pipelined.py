@@ -111,7 +111,7 @@ class PipelinedAgent:
         self._t_eou: int | None = None
         self._t_final: int | None = None
         self._t_first_ns: int | None = None
-        self._last_outcome: str | None = None
+        self._last_stream_version: int | None = None  # intent version the last stream planned for
         self._burst_used = False
 
     # ------------------------------------------------------------------ helpers
@@ -183,20 +183,39 @@ class PipelinedAgent:
             delay = period - (asyncio.get_running_loop().time() - t0)
             await asyncio.sleep(max(0.0, delay))
 
+    def _superseded(self) -> bool:
+        """The last stream planned for an intent version that is no longer current."""
+        return self._last_stream_version is not None and self._last_stream_version != self.state.intent.version
+
     async def _pace(self) -> None:
+        """Keep model_min_interval_s between calls, except once per burst when the
+        last stream's plan was made for a superseded intent version: the
+        speaker corrected themselves, whether that stream was cancelled
+        mid-generation or had already finished (its commands are dropped
+        either way), so the replacement call goes out at once. Two calls
+        (~5.8k tokens) fit the 7k/min limit. A wait in progress ends early
+        when the intent moves on."""
         if self._last_call_ns is None or self.s.model_min_interval_s <= 0:
             return
-        if self._last_outcome == "cancelled_intent" and not self._burst_used:
-            # the speaker corrected themselves: the replacement call goes out at
-            # once (2 calls ~5.8k tokens fit the 7k/min limit), once per burst
-            self._burst_used = True
-            trace.event("rate_pace_skipped", step=self._stream_no + 1, reason="after_correction")
-            return
-        self._burst_used = False
-        wait = self.s.model_min_interval_s - (trace.now_ns() - self._last_call_ns) / 1e9
-        if wait > 0:
-            trace.event("rate_pace", step=self._stream_no + 1, wait_ms=round(wait * 1000, 1))
-            await asyncio.sleep(wait)
+        traced = False
+        while True:
+            if self._superseded() and not self._burst_used:
+                self._burst_used = True
+                trace.event("rate_pace_skipped", step=self._stream_no + 1, reason="superseded",
+                            last_version=self._last_stream_version, version=self.state.intent.version)
+                return
+            wait = self.s.model_min_interval_s - (trace.now_ns() - self._last_call_ns) / 1e9
+            if wait <= 0:
+                break
+            if not traced:
+                trace.event("rate_pace", step=self._stream_no + 1, wait_ms=round(wait * 1000, 1))
+                traced = True
+            self.state.intent_changed.clear()  # no stream is in flight while pacing
+            try:
+                await asyncio.wait_for(self.state.intent_changed.wait(), wait)
+            except asyncio.TimeoutError:
+                break
+        self._burst_used = False  # a paced call: the next correction may skip again
 
     async def _stream(self, n: int, mf: MarkedFrame, image, instruction: str, version: int) -> None:
         """One model request; commands go to the queue as they close. One retry on 429."""
@@ -269,6 +288,7 @@ class PipelinedAgent:
             self._step_exec[n] = {"ms": 0.0, "results": [], "t_open": t0}
 
             st.intent_changed.clear()
+            self._last_stream_version = intent.version
             st.stream_opened(n)
             task = asyncio.create_task(self._stream(n, mf, image, intent.text, intent.version))
             st.inflight = task
@@ -297,7 +317,6 @@ class PipelinedAgent:
                     await asyncio.gather(task, return_exceptions=True)
                 st.inflight = None
                 st.stream_closed(n, outcome)
-                self._last_outcome = outcome
             trace.event("step_model", step=n, ms=_ms(t1, trace.now_ns()), outcome=outcome,
                         commands=[])  # commands are traced as cmd_queued
             if self._stream_no >= max_calls and not self._finished.is_set():

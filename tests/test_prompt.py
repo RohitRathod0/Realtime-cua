@@ -65,3 +65,9 @@ def test_user_text_format():
 
 def test_user_text_without_elements():
     assert "ELEMENTS:\n(none)\n" in build_user_text("scroll down", [])
+
+
+def test_system_prompt_warns_about_speech_to_text():
+    line = ("The instruction comes from speech-to-text and may contain homophones or self-corrections; "
+            "when the speaker corrects themselves, follow only the last instruction.")
+    assert line in SYSTEM_PROMPT

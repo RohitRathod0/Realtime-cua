@@ -149,6 +149,49 @@ async def test_replacement_call_after_correction_skips_pacing_once(trace_file):
     assert any(e["event"] == "rate_pace_skipped" for e in ev)
 
 
+async def test_finished_then_superseded_stream_skips_pacing_once(trace_file):
+    """Live T5 shape: the speculative stream finishes before the correction
+    arrives; its held click is dropped by the bump, and the corrected call
+    must not wait out model_min_interval_s."""
+    s = Settings(_env_file=None, model_min_interval_s=5, capture_fps=60)
+    model = ScriptedModel([[{"action": "click", "mark": SETTINGS}, {"action": "done"}],
+                           [{"action": "click", "mark": PROFILE}]], delay=0.01, first_delay=0.01)
+    agent, backend = make(model, settings=s, stop_on="Profile")
+    script = [(0.0, "partial", "open the settings"), (0.05, "partial", "open the settings"),
+              (0.3, "partial", "open the settings no open the"),  # stream 1 long finished
+              (0.1, "final", "open the settings, no, open the profile page")]
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    r = await agent.run(None, max_steps=3, timeout_s=8, voice=voice(script))
+    assert backend.clicks == ["Profile"] and loop.time() - t0 < 2  # no 5 s pace
+    ev = read_events(trace_file)
+    assert first(ev, "stream_close", stream=1)["outcome"] == "complete"
+    assert first(ev, "exec_drop", step=1)["reason"].startswith("old_intent")
+    skip = first(ev, "rate_pace_skipped")
+    assert skip["reason"] == "superseded" and skip["last_version"] < skip["version"]
+    assert len(model.calls) == 2 and r.final_to_first_action_ms < 1000
+
+
+async def test_same_version_follow_up_is_still_paced(trace_file):
+    s = Settings(_env_file=None, model_min_interval_s=0.6, capture_fps=60)
+    model = ScriptedModel([[{"action": "wait", "ms": 1}], [{"action": "click", "mark": PROFILE}]])
+    agent, backend = make(model, settings=s, stop_on="Profile")
+
+    async def nudge():  # a page change after stream 1 asks for a second plan, same intent
+        await asyncio.sleep(0.2)
+        agent.state.state_changed.set()
+
+    task = asyncio.create_task(nudge())
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await agent.run("open the profile page", max_steps=2, timeout_s=5)
+    await task
+    ev = read_events(trace_file)
+    assert any(e["event"] == "rate_pace" for e in ev)
+    assert not any(e["event"] == "rate_pace_skipped" for e in ev)
+    assert loop.time() - t0 >= 0.55
+
+
 # --------------------------------------------------------------------------- irreversible gating
 
 
