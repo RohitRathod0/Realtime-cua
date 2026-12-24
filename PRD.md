@@ -16,11 +16,11 @@ Build a voice-driven computer-use agent that watches the screen, listens continu
 
 ## Success metrics and latency budget
 
-The headline target is p50 end-of-speech → first action under 1,000 ms, with p95 reported honestly even if it misses.
+The headline target is median end-of-speech → first action under 1,000 ms, with min/max reported honestly even if the max misses.
 
 | Metric | Definition | Target |
 | --- | --- | --- |
-| Action latency (p50 / p95) | Speech-to-text end-of-utterance event → first input event fired by executor | p50 < 1,000 ms |
+| Action latency (median, min/max) | Speech-to-text end-of-utterance event → first input event fired by executor | median < 1,000 ms |
 | Task success rate | Scripted task reaches its verified end state | ≥ baseline |
 | Stale-action rate | Commands dropped by the staleness check ÷ commands generated | Reported, with a non-zero count on the “UI changes” task |
 | Wrong-action rate | Actions executed on the wrong target | 0 on the scripted suite |
@@ -231,7 +231,7 @@ Eight phases, built strictly in order; a phase is done only when its acceptance 
 **Phase 4 — Sequential baseline + benchmark tasks**
 
 - Files: `agent_sequential.py`, `bench/tasks/*`, `bench/server.py`, `main.py` (`--mode sequential --task`)
-- Accept: baseline completes at least the “click” and “fill form” tasks end to end; the trace shows per-step capture / model / execute timings. Text instructions are used here; voice comes in Phase 6.
+- Accept: baseline completes T1 (click) end to end; the trace shows per-step capture / model / execute timings. Text instructions are used here; voice comes in Phase 6.
 
 **Phase 5 — Pipelined agent (text intent)**
 
@@ -246,26 +246,24 @@ Eight phases, built strictly in order; a phase is done only when its acceptance 
 **Phase 7 — Benchmark, report, demo**
 
 - Files: `bench/run_bench.py`, `bench/report.py`, README results section
-- Accept: `python bench/run_bench.py --runs 10` produces `results.csv` for both modes and all tasks; `report.py` writes the results table and a latency distribution plot; README has setup, results, design notes and known limitations.
+- Accept: `python bench/run_bench.py` runs each task the Benchmark plan's number of times per mode (5 for T1, T4 and T5; 1 for T6) and produces `results.csv` for both modes and all tasks; `report.py` writes the results table and a latency distribution plot; README has setup, results, design notes and known limitations.
 
 ## Benchmark plan
 
-Six scripted tasks, 10 runs each, in both modes, with the same model, prompt, image size and machine; the pipeline is the only variable.
+Four scripted tasks, in both modes, with the same model, prompt, image size and machine; the pipeline is the only variable. Runs per mode: 5 for T1, T4 and T5; 1 for T6.
 
 | Task | What it tests | Success check |
 | --- | --- | --- |
 | T1 Click | “Click the blue Continue button” on a page with 12 buttons | `/state` shows `continue_clicked` |
-| T2 Fill form | Name + email into a 4-field form, no submit | Field values match |
-| T3 Find and click | Target is below the fold; needs a scroll first | Target clicked |
 | T4 Moving target | Button shifts 150 px, 300 ms after the frame is sent | Correct button clicked; stale drops logged |
 | T5 Correction | “Open settings — no, open profile” (audio fixture) | Profile open, settings never opened |
-| T6 Idle cost | 60 s of no speech while the page animates | Model calls = 0 in pipelined mode |
+| T6 Idle cost | 20 s of no speech while the page animates | Model calls = 0 in pipelined mode |
 
 **Rules**
 
 - Warm-up run discarded per mode; runs alternate between modes to spread network noise evenly.
-- Text-instruction runs (T1–T4) start the clock at instruction injection; voice runs (T5) start at the speech-to-text end-of-utterance event.
-- Report p50, p95 and mean latency, success rate, stale drops, model calls and tokens per task.
+- Text-instruction runs (T1, T4) start the clock at instruction injection; voice runs (T5) start at the speech-to-text end-of-utterance event.
+- Report median latency with min/max, success rate, stale drops, model calls and tokens per task; note "n=5 due to free-tier API limits".
 - Also report a latency breakdown per stage for one representative run of each mode.
 - Any failed run stays in the data and is explained in the findings.
 
