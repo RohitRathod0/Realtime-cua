@@ -74,13 +74,13 @@ def test_closed_tracer_raises(tmp_path):
 def test_config_loads_defaults_without_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # no .env here
     for key in list(__import__("os").environ):
-        if key.startswith("RCUA_") or key == "NVIDIA_API_KEY":
+        if key.startswith("RCUA_") or key == "GROQ_API_KEY":
             monkeypatch.delenv(key)
     s = Settings()
     assert s.frame_diff_threshold == 0.02
     assert s.max_cmd_age_ms == 1500
     assert s.model_image_max_px == 1024
-    assert s.nvidia_api_key.get_secret_value() == ""
+    assert s.groq_api_key.get_secret_value() == ""
 
 
 def test_config_reads_env_override(monkeypatch):

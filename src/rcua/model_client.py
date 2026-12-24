@@ -1,5 +1,5 @@
 """Streaming multimodal model client for an OpenAI-compatible chat API
-(build.nvidia.com: https://integrate.api.nvidia.com/v1).
+(Groq: https://api.groq.com/openai/v1).
 
 Transport: plain ``httpx.AsyncClient(http2=True)``, no SDK. All calls share
 one warm HTTP/2 connection (``warm()`` opens it before the first real
@@ -13,6 +13,9 @@ Caching: the static prefix (system message with schema and examples) comes
 first and is byte-identical on every call, so any provider-side prefix cache
 can reuse it. ``stream_end`` logs ``cached_tokens`` / ``cache_hit`` when the
 API reports ``usage.prompt_tokens_details.cached_tokens``, otherwise null.
+
+Rate limits: Groq reports them in x-ratelimit-* response headers; they are
+logged on every http_response event.
 
 Trace events per request: request_sent, http_response (headers in, with HTTP
 version), first_token (first answer text, not reasoning), command_complete
@@ -79,9 +82,9 @@ class ModelClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.s = settings or get_settings()
-        key = self.s.nvidia_api_key.get_secret_value()
+        key = self.s.groq_api_key.get_secret_value()
         if not key:
-            raise RuntimeError("NVIDIA_API_KEY is not set")
+            raise RuntimeError("GROQ_API_KEY is not set")
         self._http = httpx.AsyncClient(
             base_url=self.s.model_base_url,
             http2=True,
@@ -95,7 +98,10 @@ class ModelClient:
 
     @staticmethod
     async def _on_response(response: httpx.Response) -> None:
-        trace.event("http_response", http_version=response.http_version, status=response.status_code)
+        limits = {k[len("x-ratelimit-"):]: v for k, v in response.headers.items()
+                  if k.startswith("x-ratelimit-")}
+        trace.event("http_response", http_version=response.http_version,
+                    status=response.status_code, ratelimit=limits or None)
 
     async def warm(self) -> None:
         """Open the TLS + HTTP/2 connection with a free metadata call."""
@@ -108,6 +114,9 @@ class ModelClient:
     def build_body(self, jpeg: bytes, instruction: str,
                    elements: Iterable[Mapping[str, Any] | Sequence[Any]]) -> dict[str, Any]:
         image_url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        if len(image_url) > self.s.model_max_request_image_bytes:
+            raise ValueError(f"encoded image is {len(image_url)} bytes, over the provider limit "
+                             f"of {self.s.model_max_request_image_bytes}")
         body: dict[str, Any] = {
             "model": self.s.model_name,
             "stream": True,
@@ -122,8 +131,8 @@ class ModelClient:
                 ]},
             ],
         }
-        if self.s.model_disable_thinking:
-            body["chat_template_kwargs"] = {"enable_thinking": False}
+        if self.s.model_reasoning_effort is not None:
+            body["reasoning_effort"] = self.s.model_reasoning_effort
         return body
 
     async def stream(
@@ -181,7 +190,7 @@ class ModelClient:
                     for choice in event.get("choices") or ():
                         text = (choice.get("delta") or {}).get("content") or ""
                         if not text:
-                            continue  # reasoning_content and role-only deltas
+                            continue  # role-only deltas and any reasoning field
                         if first:
                             first = False
                             trace.event("first_token", req=rid, ttft_ms=_ms(t_sent, trace.now_ns()))

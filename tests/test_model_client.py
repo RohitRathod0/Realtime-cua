@@ -29,7 +29,7 @@ def sse(content=None, reasoning=None, usage=None) -> bytes:
     if content is not None:
         delta["content"] = content
     if reasoning is not None:
-        delta["reasoning_content"] = reasoning
+        delta["reasoning"] = reasoning
     event = {"choices": [{"index": 0, "delta": delta}] if delta else []}
     if usage is not None:
         event["usage"] = usage
@@ -75,7 +75,7 @@ class FakeAPI:
 
 
 def client(api: FakeAPI, **overrides) -> ModelClient:
-    s = Settings(_env_file=None, nvidia_api_key="test-key", **overrides)
+    s = Settings(_env_file=None, groq_api_key="test-key", **overrides)
     return ModelClient(s, transport=httpx.MockTransport(api.handler))
 
 
@@ -174,7 +174,7 @@ async def test_request_body_static_prefix_and_settings(trace_file):
     assert a["model"] == "vendor/some-vlm" and a["stream"] is True
     assert a["max_tokens"] == 256 and a["temperature"] == 0.0
     assert a["stream_options"] == {"include_usage": True}
-    assert a["chat_template_kwargs"] == {"enable_thinking": False}
+    assert a["reasoning_effort"] == "none"
     img, text = a["messages"][1]["content"]
     assert img["image_url"]["url"].startswith("data:image/jpeg;base64,")
     jpeg = base64.b64decode(img["image_url"]["url"].split(",", 1)[1])
@@ -183,12 +183,42 @@ async def test_request_body_static_prefix_and_settings(trace_file):
     assert api.requests[0]["headers"]["authorization"] == "Bearer test-key"
 
 
-async def test_thinking_kwargs_can_be_turned_off(trace_file):
+async def test_reasoning_effort_can_be_omitted(trace_file):
     api = FakeAPI([(0, DONE)])
-    mc = client(api, model_disable_thinking=False)
+    mc = client(api, model_reasoning_effort=None)
     [c async for c in mc.stream(FRAME, "x")]
     await mc.aclose()
-    assert "chat_template_kwargs" not in api.requests[0]["json"]
+    assert "reasoning_effort" not in api.requests[0]["json"]
+
+
+async def test_oversize_image_is_refused_before_sending(trace_file):
+    api = FakeAPI([(0, DONE)])
+    mc = client(api, model_max_request_image_bytes=1000)
+    with pytest.raises(ValueError, match="over the provider limit"):
+        [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
+    assert api.requests == []
+
+
+def test_default_encoding_stays_far_under_groq_image_limit():
+    s = Settings(_env_file=None)
+    worst = cv2.resize(FRAME, (3840, 2160))  # 4K frame, max quality
+    data, *_ = encode_frame(worst, s.model_image_max_px, 100)
+    assert len(base64.b64encode(data)) < s.model_max_request_image_bytes / 10
+
+
+async def test_rate_limit_headers_are_traced(trace_file):
+    class Limited(FakeAPI):
+        async def handler(self, request):
+            r = await super().handler(request)
+            r.headers.update({"x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-tokens": "4963"})
+            return r
+
+    mc = client(Limited([(0, DONE)]))
+    [c async for c in mc.stream(FRAME, "x")]
+    await mc.aclose()
+    resp = next(e for e in read_events(trace_file) if e["event"] == "http_response")
+    assert resp["ratelimit"] == {"limit-requests": "100", "remaining-tokens": "4963"}
 
 
 async def test_malformed_sse_lines_are_counted_not_fatal(trace_file):
@@ -270,8 +300,8 @@ def test_encode_frame_downscales_bgra_to_jpeg():
 
 
 def test_missing_key_is_an_error():
-    with pytest.raises(RuntimeError, match="NVIDIA_API_KEY"):
-        ModelClient(Settings(_env_file=None, nvidia_api_key=""))
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        ModelClient(Settings(_env_file=None, groq_api_key=""))
 
 
 async def test_warm_hits_models_endpoint(trace_file):
@@ -286,8 +316,8 @@ async def test_warm_hits_models_endpoint(trace_file):
 
 def live_settings():
     s = Settings()
-    if not s.nvidia_api_key.get_secret_value():
-        pytest.skip("no NVIDIA key")
+    if not s.groq_api_key.get_secret_value():
+        pytest.skip("no Groq key")
     return s
 
 
@@ -326,7 +356,13 @@ async def test_live_cancel_mid_stream_and_reuse_connection(trace_file):
     try:
         await mc.warm()
         task = asyncio.create_task(consume())
-        await asyncio.wait_for(first_cmd.wait(), timeout=mc.s.model_timeout_s)
+        waiter = asyncio.create_task(first_cmd.wait())
+        await asyncio.wait({task, waiter}, timeout=mc.s.model_timeout_s,
+                           return_when=asyncio.FIRST_COMPLETED)
+        if task.done():  # failed (e.g. 429) or finished before we could cancel
+            waiter.cancel()
+            task.result()  # re-raise the real error
+            pytest.fail("stream finished before the first command could be cancelled")
         t0 = time.perf_counter()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

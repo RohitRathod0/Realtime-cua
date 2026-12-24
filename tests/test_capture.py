@@ -207,7 +207,7 @@ def test_run_capture_traces_captured_vs_accepted(tmp_path):
 
     s = Settings(_env_file=None, capture_fps=60)
     cap = WindowCapture(lambda: Rect(0, 0, 1280, 800), sct=FakeMSS(frames=frames))
-    st = capture.run_capture(cap, seconds=1.2, settings=s)
+    st = capture.run_capture(cap, seconds=1.5, settings=s)  # >=0.5 s margin for the per-second event
     trace.close()
 
     events = [json.loads(l) for l in (tmp_path / "trace.jsonl").read_text().splitlines()]

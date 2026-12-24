@@ -11,8 +11,11 @@ equally. Calls are paced (--interval) to stay under the requests-per-minute
 quota; a 429 is waited out and retried, and counted in rate_limited, since a
 quota rejection is not a latency sample.
 
-Pacing: build.nvidia.com free tier is 40 requests/min (community-reported;
-the API sends no rate-limit headers), i.e. >= 1.5 s apart; default 2 s.
+Pacing: Groq free tier for qwen/qwen3.8-27b allows 7,000 input tokens/min
+(429 body; x-ratelimit-limit-tokens reports 8,000) and 100 requests/day
+(x-ratelimit-limit-requests). One call is ~2,650 input tokens (image counts
+as a fixed 2,048), so at most 2 calls fit in any rolling 60 s window
+(3 calls 25 s apart left 326 of 8,000 tokens); default 31 s apart.
 
 Writes:
   bench/ttft_probe_calls.csv  one row per call (raw data, errors included)
@@ -243,7 +246,7 @@ async def main(runs: int, interval_s: float, max_rate_retries: int, backoff_s: f
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--runs", type=int, default=10, help="calls per setting")
-    ap.add_argument("--interval", type=float, default=2.0, help="seconds between calls (40 RPM quota)")
+    ap.add_argument("--interval", type=float, default=31.0, help="seconds between calls (<= 2 calls per rolling minute)")
     ap.add_argument("--max-rate-retries", type=int, default=8, help="429 retries per call")
     ap.add_argument("--backoff", type=float, default=15.0, help="429 wait when the server gives none")
     ap.add_argument("--resume", action="store_true", help="keep recorded calls, run only the missing ones")

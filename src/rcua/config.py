@@ -23,16 +23,19 @@ class Settings(BaseSettings):
     )
 
     # --- keys (empty means "not configured"; live code must check) ---
-    nvidia_api_key: SecretStr = Field(
-        SecretStr(""), validation_alias=AliasChoices("RCUA_NVIDIA_API_KEY", "NVIDIA_API_KEY")
+    groq_api_key: SecretStr = Field(
+        SecretStr(""), validation_alias=AliasChoices("RCUA_GROQ_API_KEY", "GROQ_API_KEY")
     )
     deepgram_api_key: SecretStr = SecretStr("")
 
     # --- model (identical for both agents; OpenAI-compatible API) ---
-    model_base_url: str = "https://integrate.api.nvidia.com/v1"
-    model_name: str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-    model_disable_thinking: bool = Field(
-        True, description="Send chat_template_kwargs.enable_thinking=false (minimal reasoning)"
+    model_base_url: str = "https://api.groq.com/openai/v1"
+    model_name: str = "qwen/qwen3.8-27b"
+    model_reasoning_effort: str | None = Field(
+        "none", description="Groq reasoning_effort; 'none' = minimal reasoning, None = omit"
+    )
+    model_max_request_image_bytes: int = Field(
+        20_000_000, gt=0, description="Groq: requests with an image must stay under 20 MB"
     )
     model_temperature: float = Field(0.0, ge=0)
     model_max_output_tokens: int = Field(512, gt=0)
